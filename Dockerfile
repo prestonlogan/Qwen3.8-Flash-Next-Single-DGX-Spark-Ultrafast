@@ -91,6 +91,60 @@ RUN git apply /opt/patches/0015-rounding-rejection-fix.patch \
 RUN git apply /opt/patches/0016-gdn-conv-overlap.patch \
     && grep -q 'HIBANA_GDN_CONV_OVERLAP' hibana/model/flashnext/gdn.py \
     && .venv/bin/python -m compileall -q hibana/model/flashnext/gdn.py
+# 0017: pre-packed zero-shuffle coalesced uint4 Tensor-Core HyperConnection.mix (kSplitK=8, 4x N-tiling on up; bit-exact).
+RUN git apply /opt/patches/0017-hyper-mix-prepack.patch \
+    && grep -q 'hyper_mix_tc_prepack' hibana/kernels/hyper_mix_cuda.py \
+    && .venv/bin/python -m compileall -q hibana/kernels/hyper_mix_cuda.py
+# 0018: report max_model_len in /v1/models (upstream 21bac242).
+RUN git apply /opt/patches/0018-api-max-model-len.patch \
+    && grep -q 'max_model_len' hibana/api/server.py \
+    && .venv/bin/python -m compileall -q hibana/api/server.py
+# 0019: key SSD prefix store by snapshot weight files (upstream 005513af, hibana#14).
+RUN git apply /opt/patches/0019-ssd-weight-identity.patch \
+    && grep -q 'snapshot_identity' hibana/weights/safetensors.py \
+    && grep -q 'weights_identity' hibana/engine/executor.py \
+    && .venv/bin/python -m compileall -q hibana/engine/executor.py hibana/target.py hibana/weights/safetensors.py
+# 0020: lower hyper_prefill.ROWS from 1024 to 256 (1.84x faster HyperConnection.mix on 256-1023 token prefills).
+RUN git apply /opt/patches/0020-hyper-prefill-rows256.patch \
+    && grep -q '^ROWS = 256' hibana/kernels/hyper_prefill.py \
+    && .venv/bin/python -m compileall -q hibana/kernels/hyper_prefill.py
+# 0021: add bit-exact cuBLASLt FP8 tactics for Flash-Next's 36 GDN projections (8192x2560, 4096x2560, 2560x4096) at 2K prefill chunks.
+RUN git apply /opt/patches/0021-prefill-gdn-fp8-algos.patch \
+    && grep -q '(8192, 2560): 3' hibana/kernels/prefill_gemm.py \
+    && .venv/bin/python -m compileall -q hibana/kernels/prefill_gemm.py
+# 0022: enable SM120/SM121 CuTe GDN prefill for int8 SSM state pools (3.48x faster GDN prefill, -1.82s off 100K TTFT).
+RUN git apply /opt/patches/0022-cute-gdn-prefill-int8.patch \
+    && grep -q 'delta_rule_prefill_dsl' hibana/model/gdn.py \
+    && .venv/bin/python -m compileall -q hibana/model/gdn.py
+# 0023: lower w3_moe.WIDE_ROWS from 1024 to 256 (-17 ms additional 561-token TTFT; -13.9% total vs v1.4.0; zero decode impact).
+RUN git apply /opt/patches/0023-w3-moe-wide-rows256.patch \
+    && grep -q '^WIDE_ROWS = 256' hibana/kernels/w3_moe.py \
+    && .venv/bin/python -m compileall -q hibana/kernels/w3_moe.py
+
+# 0024: reuse the fused QSA page selector in single-request verify graphs.
+RUN git apply /opt/patches/0024-qsa-graph-page-selection.patch \
+    && grep -q 'fused_topk=fused_topk' hibana/model/flashnext/indexer.py \
+    && .venv/bin/python -m compileall -q hibana/kernels/qsa/selection.py hibana/model/flashnext/indexer.py
+
+# 0025: opt-in cadence for an existing stream during prompt prefill.
+RUN git apply /opt/patches/0025-smooth-streaming-cadence.patch \
+    && grep -q 'smooth_streaming=current().smooth_streaming' hibana/api/server.py \
+    && .venv/bin/python -m compileall -q hibana/api/server.py hibana/engine/config.py hibana/engine/scheduler.py
+
+# 0026: one-request W3 verify skips router score work when the guaranteed set fills the budget.
+RUN git apply /opt/patches/0026-single-verify-route-budget.patch \
+    && grep -q 'def _budget_select_single_kernel' hibana/kernels/flashnext_fused.py \
+    && .venv/bin/python -m compileall -q hibana/kernels/flashnext_fused.py
+
+# 0027: score and rank only visible groups in the single-request verify graph.
+RUN git apply /opt/patches/0027-qsa-visible-prefix.patch \
+    && grep -q 'topk_pages_visible' hibana/kernels/qsa/csrc/score_exact.cu \
+    && .venv/bin/python -m compileall -q hibana/kernels/qsa/selection.py
+
+# 0028: do not read stale partial outputs from empty sparse attention splits.
+RUN git apply /opt/patches/0028-qsa-empty-split-merge.patch \
+    && grep -q 'mask=lse !=' hibana/kernels/qsa/attention.py \
+    && .venv/bin/python -m compileall -q hibana/kernels/qsa/attention.py
 
 ENV PATH=/opt/hibana/.venv/bin:/usr/local/cuda/bin:$PATH CUDA_HOME=/usr/local/cuda TRITON_CACHE_DIR=/root/.cache/triton
 # No GPU at build time: the launcher is torch-free, so check that it and the locked torch build are there.

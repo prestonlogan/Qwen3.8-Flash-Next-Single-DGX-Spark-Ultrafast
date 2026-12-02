@@ -23,6 +23,7 @@ case ${SSD:-on} in
   *) echo "SSD must be on or off (got $SSD)" >&2; exit 2 ;;
 esac
 export HIBANA_HOST_FLOOR_GIB=${HOST_FLOOR_GIB:-12}
+export HIBANA_SMOOTH_STREAMING=${SMOOTH_STREAMING:-0}
 export HIBANA_VISION_MAX_PIXELS=${HIBANA_VISION_MAX_PIXELS:-${VISION_MAX_PIXELS:-4194304}}
 export HIBANA_DEFAULT_TEMPERATURE=${HIBANA_DEFAULT_TEMPERATURE:-${DEFAULT_TEMPERATURE:-}}
 export HIBANA_DEFAULT_TOP_P=${HIBANA_DEFAULT_TOP_P:-${DEFAULT_TOP_P:-}}
@@ -30,7 +31,7 @@ for name in "${!HIBANA_TG_@}" HIBANA_THINK_GUARD; do
   [[ -n ${!name:-} ]] || unset "$name"
 done
 
-# TUNING=v1.1 (default, PROFILE=fast only): the distilled MTP draft head, the repetition guard with its late </think>
+# TUNING=v1.1 (default, PROFILE=fast and PROFILE=throughput): the distilled MTP draft head, the repetition guard with its late </think>
 # ramp, and the GB10 kernel and routing settings from patch 0004, with lightly relaxed speculative acceptance (Hibana's
 # top-3 rule at temperature 0, accept_soft 0.35 when sampling; v1.0.0 used 0.5). TUNING=v1.1-exact is the same stack
 # with exact acceptance: output follows the served model exactly, slower at temperature 0. TUNING=stock serves
@@ -42,16 +43,17 @@ case $tuning in
   stock) ;;
   *) echo "TUNING must be v1.1, v1.1-exact or stock (got $tuning)" >&2; exit 2 ;;
 esac
-if [[ $profile == fast && $tuning == v1.1* ]]; then
+if [[ ($profile == fast || $profile == throughput) && $tuning == v1.1* ]]; then
   head_dir=${HIBANA_RESULTS:-/data}/w3-checkpoints
   for f in mtp-t35-overlap-body.pt mtp-t35-overlap-w3exp.pt; do
     [[ -s $head_dir/$f ]] || { echo "TUNING=$tuning needs $head_dir/$f (the download service fetches it)" >&2; exit 2; }
   done
+  [[ $profile == throughput ]] && SPEC=${SPEC:-8}
   v11=(
     # Speculation: acceptance rule for this TUNING, the distilled draft head, a measured draft-step cost.
-    "${accept[@]}" HIBANA_SPEC_STEP_COST=0.045 HIBANA_VISION_SPEC=1
+    "${accept[@]}" HIBANA_SPEC_ADAPTIVE=1 HIBANA_SPEC_STEP_COST=0.045 HIBANA_VISION_SPEC=1
     HIBANA_MTP_QSA_GUIDE=1 HIBANA_QSA_GUIDE_LAYER=43
-    HIBANA_MTP_QSA_GUIDE_LOCAL=14336 HIBANA_MTP_QSA_GUIDE_WIDTH=2048 HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT=65536
+    HIBANA_MTP_QSA_GUIDE_LOCAL=8192 HIBANA_MTP_QSA_GUIDE_WIDTH=2048 HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT=16384
     HIBANA_MTP_WEIGHTS=$head_dir/mtp-t35-overlap-body.pt HIBANA_MTP_W3_EXPERTS=1
     HIBANA_MTP_W3_EXPERTS_PATH=$head_dir/mtp-t35-overlap-w3exp.pt
     # Precision and routing.
@@ -65,6 +67,25 @@ if [[ $profile == fast && $tuning == v1.1* ]]; then
     HIBANA_THINK_SOFT_END_FRAC=0.58 HIBANA_THINK_SOFT_FIRM_FRAC=0.70
   )
   for kv in "${v11[@]}"; do
+    name=${kv%%=*}
+    [[ -n ${!name:-} ]] || export "$kv"
+  done
+elif [[ $profile == exact && $tuning == v1.1* ]]; then
+  head_dir=${HIBANA_RESULTS:-/data}/w3-checkpoints
+  for f in mtp-t35-overlap-body.pt mtp-t35-overlap-w3exp.pt; do
+    [[ -s $head_dir/$f ]] || { echo "TUNING=$tuning needs $head_dir/$f (the download service fetches it)" >&2; exit 2; }
+  done
+  # Draft-only and lossless acceleration for PROFILE=exact: keeps NVFP4 experts, BF16 KV/SSM, and exact acceptance.
+  SPEC=${SPEC:-8}
+  v11_exact=(
+    HIBANA_SPEC_ADAPTIVE=1 HIBANA_SPEC_STEP_COST=0.025 HIBANA_VISION_SPEC=1
+    HIBANA_MTP_QSA_GUIDE=1 HIBANA_QSA_GUIDE_LAYER=43
+    HIBANA_MTP_QSA_GUIDE_LOCAL=8192 HIBANA_MTP_QSA_GUIDE_WIDTH=2048 HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT=16384
+    HIBANA_MTP_WEIGHTS=$head_dir/mtp-t35-overlap-body.pt HIBANA_MTP_W3_EXPERTS=1
+    HIBANA_MTP_W3_EXPERTS_PATH=$head_dir/mtp-t35-overlap-w3exp.pt
+    HIBANA_HYPER_MIX_CUDA=16 HIBANA_WARMUP_PREFILL_TOKENS=4096 HIBANA_QSA_PREFILL_BACKEND=auto
+  )
+  for kv in "${v11_exact[@]}"; do
     name=${kv%%=*}
     [[ -n ${!name:-} ]] || export "$kv"
   done
