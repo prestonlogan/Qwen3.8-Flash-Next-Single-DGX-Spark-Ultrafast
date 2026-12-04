@@ -177,6 +177,10 @@ RUN git apply /opt/patches/0035-omit-structured-reasoning.patch \
 RUN git apply /opt/patches/0036-line-start-think-fences.patch \
     && .venv/bin/python /opt/patches/test_0036_line_start_think_fences.py
 
+# 0037: leave EOS alone once a forced close has a non-whitespace answer.
+RUN git apply /opt/patches/0037-rescue-only-empty-answers.patch \
+    && .venv/bin/python /opt/patches/test_0037_empty_answer_rescue.py
+
 ARG V15_FORCED_TOOL_BUDGET_VARIANT=0
 RUN if [ "$V15_FORCED_TOOL_BUDGET_VARIANT" = 1 ]; then \
         git apply /opt/patches/variants/forced-tool-thinking-budget.patch && \

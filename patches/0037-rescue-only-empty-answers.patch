@@ -1,0 +1,65 @@
+diff --git a/hibana/engine/think_close.py b/hibana/engine/think_close.py
+index 0f2a4cf..96ac56f 100644
+--- a/hibana/engine/think_close.py
++++ b/hibana/engine/think_close.py
+@@ -13,7 +13,8 @@ from __future__ import annotations
+
+ import torch
+
+-from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID, install_newline_ids
++from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID
++from hibana.engine.think_guard import install_newline_ids, install_whitespace_ids
+
+ # The turn-ending stop tokens (im_end, endoftext): never legal inside thinking.
+ # Masking only the close id routes quote-intent into EOS, which the think
+@@ -41,6 +42,7 @@ def install(ex, tok) -> None:
+     executor (`ex`). `tok` is the api SnapshotTokenizer."""
+     vocab = tok._tok.get_vocab(with_added_tokens=True)
+     install_newline_ids(vocab)
++    install_whitespace_ids(vocab)
+     # The model's vocabulary is wider than the tokenizer's (Flash-Next: 248,320 logits, 248,077 entries): an id in the
+     # gap is a legal prompt id and a possible sample, and it indexes these tables.
+     size = max(max(vocab.values()) + 1, int(getattr(getattr(ex, "target", None), "vocab_size", 0) or 0))
+diff --git a/hibana/engine/think_guard.py b/hibana/engine/think_guard.py
+index 5d2e971..1ec160e 100644
+--- a/hibana/engine/think_guard.py
++++ b/hibana/engine/think_guard.py
+@@ -83,6 +83,16 @@ def install_newline_ids(vocab: dict[str, int]) -> None:
+     _NEWLINE_IDS = frozenset(token for text, token in vocab.items() if "Ċ" in text or "\n" in text)
+
+
++_WHITESPACE_IDS = frozenset((198, 271))
++
++
++def install_whitespace_ids(vocab: dict[str, int]) -> None:
++    """Record tokens whose whole surface is whitespace, including byte-level BPE markers."""
++    global _WHITESPACE_IDS
++    markers = str.maketrans("ĠĉĊċČč", " \t\n\v\f\r")
++    _WHITESPACE_IDS = frozenset(token for surface, token in vocab.items() if surface.translate(markers).isspace())
++
++
+ # Prose & thinking n-gram parameters
+ _LONG_N = int(os.environ.get("HIBANA_TG_LONG_N", "24"))
+ _LONG_WIN = int(os.environ.get("HIBANA_TG_LONG_WIN", "4096"))
+@@ -530,6 +540,13 @@ def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
+             st.vis_tokens += 1
+
+
++def _empty_visible_answer(r, visible_count: int, before_eos: list[int]) -> bool:
++    # The count is bounded at the rescue site. Check both previously committed
++    # visible tokens and the prefix of this speculative emission.
++    previous = r.output_ids[-visible_count:] if visible_count else []
++    return all(token in _WHITESPACE_IDS for token in (*previous, *before_eos))
++
++
+ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
+     enabled = _ENABLED if enabled_override is None else enabled_override
+     if not enabled or not emitted:
+@@ -635,6 +652,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+             and st.forced_close
+             and not st.rescued_post_close
+             and st.vis_tokens + len(emitted) <= 8
++            and _empty_visible_answer(r, st.vis_tokens, emitted[:-1])
+             and (max_tok == 0 or (max_tok - out_len) >= 64)
+         ):
+             out = list(emitted)
