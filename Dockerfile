@@ -181,6 +181,10 @@ RUN git apply /opt/patches/0036-line-start-think-fences.patch \
 RUN git apply /opt/patches/0037-rescue-only-empty-answers.patch \
     && .venv/bin/python /opt/patches/test_0037_empty_answer_rescue.py
 
+# 0038: optional EOS masking within visible tool calls and Markdown.
+RUN git apply /opt/patches/0038-opt-in-visible-eos-guard.patch \
+    && .venv/bin/python /opt/patches/test_0038_visible_eos_guard.py
+
 ARG V15_FORCED_TOOL_BUDGET_VARIANT=0
 RUN if [ "$V15_FORCED_TOOL_BUDGET_VARIANT" = 1 ]; then \
         git apply /opt/patches/variants/forced-tool-thinking-budget.patch && \
