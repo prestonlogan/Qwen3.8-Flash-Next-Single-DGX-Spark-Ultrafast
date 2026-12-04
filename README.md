@@ -259,6 +259,9 @@ Reasoning is not a safe place for secrets. The model can quote sensitive prompt 
 answers, or tool arguments. Keep secrets out of prompts and scope tool access separately.
 [Issue #36 diagnosis](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast/issues/36#issuecomment-7362403208)
 
+Set `HIBANA_VISIBLE_EOS_GUARD=1` to mask EOS while a visible tool call, line-start Markdown fence, or inline
+backtick span is open. It defaults to `0`. Spark validation of the opt-in setting is pending.
+
 When the think guard ends a visible repetition loop, the finish reason defaults to `stop`.
 Set `HIBANA_REPORT_REPETITION_STOP=1` to receive Hibana's `repetition` reason in OpenAI-compatible streaming
 and non-streaming responses and in the Messages API. A guard that closes only the thinking block lets
@@ -424,7 +427,7 @@ Put overrides in `.env` (see `.env.example`).
 | `RESTART` | `no` | Docker restart policy. Set `unless-stopped` for a server that runs unattended: it restarts after a reboot and after an engine failure (see below) |
 | `HF_CACHE` | `~/.cache/huggingface` | Shared Hugging Face cache for the checkpoint |
 | `DATA_DIR` | `~/.cache/hibana-flashnext` | 3-bit copies and the SSD tier (logs go to container stdout) |
-| `HIBANA_IMAGE` | `hibana-flashnext-vision:v15-guard-followups-v3` | Engine image tag |
+| `HIBANA_IMAGE` | `hibana-flashnext-vision:v15-guard-followups-v4` | Engine image tag |
 
 ### Several clients at once
 

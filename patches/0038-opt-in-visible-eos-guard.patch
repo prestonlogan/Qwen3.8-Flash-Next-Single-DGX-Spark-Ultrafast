@@ -1,23 +1,23 @@
 diff --git a/hibana/engine/config.py b/hibana/engine/config.py
-index 0a76dca..87a4582 100644
+index 0a76dca..8a9b1f3 100644
 --- a/hibana/engine/config.py
 +++ b/hibana/engine/config.py
-@@ -130,6 +130,7 @@ class EngineConfig:
-     mtp_qsa_guide_min_context: int = 65536    # HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT: minimum context before guided drafting activates
-     qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2, <=32K)
-     ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on two Sparks, 0: off
+@@ -88,6 +88,7 @@ class EngineConfig:
+     hf_cache: str | None = None               # HIBANA_HF_CACHE, else HF_HOME: the 27B's model cache
+     flashnext_cache: str | None = None        # HIBANA_FLASHNEXT_CACHE: Flash-Next's model cache
+     max_context: int | None = None            # HIBANA_MAX_CONTEXT (0/unset: the target's)
 +    visible_eos_guard: bool = False           # HIBANA_VISIBLE_EOS_GUARD: keep open visible markup from ending on EOS
-     smooth_streaming: bool = False             # HIBANA_SMOOTH_STREAMING: yield sooner to an active decode
-     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
-     ssd: bool = False                         # HIBANA_SSD
-@@ -228,6 +229,7 @@ class EngineConfig:
-             mtp_qsa_guide_min_context=_positive(e, "HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT", 65536),
-             qsa_prefill_backend=_str(e, "HIBANA_QSA_PREFILL_BACKEND", "original"),
-             ple_resident=e.get("HIBANA_PLE_RESIDENT", "auto"),
+     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
+     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
+     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot for decode-sized all-reduces between two ranks) or nccl (every one on NCCL, as vLLM)
+@@ -188,6 +189,7 @@ class EngineConfig:
+             hf_cache=_str(e, "HIBANA_HF_CACHE") or _str(e, "HF_HOME"),
+             flashnext_cache=_str(e, "HIBANA_FLASHNEXT_CACHE"),
+             max_context=_int(e, "HIBANA_MAX_CONTEXT", 0) or None,
 +            visible_eos_guard=_flag(e, "HIBANA_VISIBLE_EOS_GUARD"),
-             smooth_streaming=_flag(e, "HIBANA_SMOOTH_STREAMING"),
-             ssd=_flag(e, "HIBANA_SSD"),
-             ssd_gib=float(e.get("HIBANA_SSD_GIB") or "200"),
+             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
+             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
+             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
 diff --git a/hibana/engine/spec.py b/hibana/engine/spec.py
 index 9814db5..2798988 100644
 --- a/hibana/engine/spec.py

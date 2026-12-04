@@ -1,7 +1,7 @@
 # v1.5.0 draft release notes for PR #28
 
 This candidate adds patches 0029–0038 to Hibana `d474b74d` and uses image tag
-`hibana-flashnext-vision:v15-guard-followups-v3`. The combined GPU validation is **pending Spark run**.
+`hibana-flashnext-vision:v15-guard-followups-v4`. The combined GPU validation is **pending Spark run**.
 See the [changelog](../CHANGELOG.md) for the patch-by-patch changes.
 
 ## Guard and API changes

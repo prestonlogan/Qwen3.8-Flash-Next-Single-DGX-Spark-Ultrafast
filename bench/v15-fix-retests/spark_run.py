@@ -15,7 +15,7 @@ from spark_runner import Kit, MemoryFloor, ServerCleanupError, handle_terminatio
 from tc87_bisect import make_context
 
 
-IMAGE = "hibana-flashnext-vision:v15-guard-followups-v3"
+IMAGE = "hibana-flashnext-vision:v15-guard-followups-v4"
 BASELINE = "cb6380455a368ba9d68faea9a3582fa046fa5f5d"
 BASE_IMAGE = "hibana-flashnext-vision:v15-lcb-v140"
 EXPECTED = "estimates per step below, with about 12–42 hours total for cached weights"

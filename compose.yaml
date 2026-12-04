@@ -4,7 +4,7 @@
 name: hibana-flashnext-vision
 
 x-image: &image
-  image: ${HIBANA_IMAGE:-hibana-flashnext-vision:v15-guard-followups-v3}
+  image: ${HIBANA_IMAGE:-hibana-flashnext-vision:v15-guard-followups-v4}
   build:
     context: .
     args:

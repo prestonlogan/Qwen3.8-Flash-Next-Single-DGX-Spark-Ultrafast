@@ -27,7 +27,11 @@ def check():
                 req.push(token)
         assert req.output_ids[-len(proposed):] == [*proposed[:-1], last]
         assert req.finished is (last == eos)
-    print(f"0037 empty-answer rescue: {len(cases)} cases passed")
+    req = replay(module, [*range(1000, 1072), eos], [guard._OPEN_ID], chunk=1)
+    assert req.output_ids[-1] == guard._CLOSE_ID
+    req.push(502)  # a normal, non-speculative decode step did not call the guard
+    assert module["apply_think_guard"](req, [eos], enabled_override=True) == [eos]
+    print(f"0037 empty-answer rescue: {len(cases) + 1} cases passed")
 
 
 if __name__ == "__main__":

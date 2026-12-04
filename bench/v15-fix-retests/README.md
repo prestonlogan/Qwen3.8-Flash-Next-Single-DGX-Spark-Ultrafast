@@ -10,7 +10,7 @@ LiveCodeBench configurations. The [Spark run instructions](../../tools/README.md
 per-step time estimates, and resume command.
 
 When running #24, #33 or #40 individually, build the candidate image beforehand. The scripts default to
-`hibana-flashnext-vision:v15-guard-followups-v3`.
+`hibana-flashnext-vision:v15-guard-followups-v4`.
 Set `--image` to select another local build. `--hf-cache`, `--data-dir` and `--port` override the normal Spark
 paths and port 18889. The optional `--dry-run` records the plan without starting a server.
 
