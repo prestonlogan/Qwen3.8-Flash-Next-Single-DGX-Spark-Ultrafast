@@ -1,0 +1,2817 @@
+diff --git a/hibana/cache/spec_budget.py b/hibana/cache/spec_budget.py
+index c366f0b..d8e2260 100644
+--- a/hibana/cache/spec_budget.py
++++ b/hibana/cache/spec_budget.py
+@@ -31,7 +31,14 @@ class SpecConfig:
+ def tensor_bytes(snapshot, prefix=''):
+     """Safetensors headers only: no tensor materialization or backend import."""
+     total, largest = 0, 0
+-    shards = sorted(snapshot.glob('*.safetensors'))
++    index_path = snapshot / 'model.safetensors.index.json'
++    if index_path.is_file():
++        wmap = json.loads(index_path.read_text()).get('weight_map', {})
++        shards = sorted({snapshot / rel for name, rel in wmap.items() if not prefix or name.startswith(prefix)})
++        if not shards:
++            shards = sorted({snapshot / rel for rel in wmap.values()})
++    else:
++        shards = sorted(snapshot.glob('*.safetensors'))
+     if not shards:
+         raise FileNotFoundError(f'no *.safetensors under {snapshot}: download the pinned checkpoint into the model cache')
+     for shard in shards:
+@@ -74,8 +81,11 @@ def budget(spec, batch, *, cache_slots=96, target=None):
+     if spec.name == 'mtp':
+         weights, largest = tensor_bytes(t.snapshot_dir(), t.mtp_prefix)
+         if t.family == 'flashnext':
+-            # The expert tensors (most of the bytes) are stored FP8 and loaded one expert at a time.
+-            weights, largest = weights // 2, 4 * 2**20
++            # BF16 MTP checkpoints (>3.5 GiB) are converted to FP8 on load; already-quantized FP8/NVFP4 MTP
++            # checkpoints stay near their checkpoint byte size and load one expert at a time.
++            if weights > 3_500_000_000:
++                weights = weights // 2
++            largest = min(largest, 16 * 2**20)
+         fixed += weights + 2 * largest + 128 * 2**20
+         page_bytes = 2 * t.num_kv_heads * t.head_dim * 2
+     elif spec.name == 'dflash2':
+diff --git a/hibana/kernels/csf_decode.py b/hibana/kernels/csf_decode.py
+new file mode 100644
+index 0000000..05fc8ea
+--- /dev/null
++++ b/hibana/kernels/csf_decode.py
+@@ -0,0 +1,135 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Runtime NVFP4-CSF (codec 0) -> CUTLASS SM120 swizzled E4M3 scale decoder."""
++
++from __future__ import annotations
++
++import hashlib
++import os
++from dataclasses import dataclass
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++
++_SRC = Path(__file__).resolve().parent / "csrc" / "csf_decode.cu"
++_SCRATCH: dict[tuple[torch.device, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
++
++
++@lru_cache(maxsize=1)
++def _module():
++    from hibana.engine.config import current
++    from hibana.kernels.jit import load
++
++    arch = current().cuda_arch
++    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", arch)
++    revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
++    return load(
++        name=f"hibana_csf_decode_{revision}",
++        sources=[str(_SRC)],
++        extra_cuda_cflags=["-O3", "--use_fast_math"],
++        verbose=False,
++    )
++
++
++@dataclass
++class CsfExpertScales:
++    """Compressed NVFP4-CSF scales for one MoE layer (up|gate and down)."""
++    fixed_13: torch.Tensor     # [E, R13/16, 16*(1 + C13/2)] uint8
++    exc_13: torch.Tensor       # [N13] int32 (bit-cast uint32)
++    slab_off_13: torch.Tensor  # [E, R13/128 + 1] int32
++    r13: int
++    c13: int
++    fixed_2: torch.Tensor      # [E, R2/16, 16*(1 + C2/2)] uint8
++    exc_2: torch.Tensor        # [N2] int32 (bit-cast uint32)
++    slab_off_2: torch.Tensor   # [E, R2/128 + 1] int32
++    r2: int
++    c2: int
++
++    @property
++    def bytes(self) -> int:
++        return (
++            self.fixed_13.numel()
++            + self.exc_13.numel() * 4
++            + self.slab_off_13.numel() * 4
++            + self.fixed_2.numel()
++            + self.exc_2.numel() * 4
++            + self.slab_off_2.numel() * 4
++        )
++
++
++def shared_scale_scratch(
++    device: torch.device, experts: int, r13: int, c13: int, r2: int, c2: int
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Process-wide single-layer CUTLASS-swizzled scale scratch reused across all 48 MoE layers.
++
++    Returns (s13_int32 [E, r13, c13/4], s2_int32 [E, r2, c2/4], unique_ids [E], unique_count [1]).
++    Total size for Flash-Next (E=512, 1280x160 + 2560x40): 150 MiB ONCE for all 48 layers.
++    """
++    key = (device, experts, r13, c13, r2, c2)
++    buf = _SCRATCH.get(key)
++    if buf is None:
++        s13 = torch.empty((experts, r13, c13 // 4), dtype=torch.int32, device=device)
++        s2 = torch.empty((experts, r2, c2 // 4), dtype=torch.int32, device=device)
++        unique_ids = torch.empty((experts,), dtype=torch.int32, device=device)
++        unique_count = torch.empty((1,), dtype=torch.int32, device=device)
++        buf = (s13, s2, unique_ids, unique_count)
++        _SCRATCH[key] = buf
++    return buf
++
++
++def pack_csf_exceptions(exc_list: list[torch.Tensor], r: int, c: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
++    """Concatenate per-expert exception uint32 streams and build [E, R/128 + 1] int32 per-slab offsets."""
++    experts = len(exc_list)
++    slabs = r // 128
++    slab_elems = 128 * c
++    bounds = torch.arange(slabs + 1, dtype=torch.int64) * slab_elems
++    slab_off = torch.empty((experts, slabs + 1), dtype=torch.int32)
++    parts: list[torch.Tensor] = []
++    cursor = 0
++    for e, exc in enumerate(exc_list):
++        n = exc.numel()
++        if n > 0:
++            w = exc.reshape(-1).to(torch.int64) & 0xFFFFFFFF
++            pos = w & 0xFFFFFF
++            # Ensure monotonic positions (checkpoint is already sorted; guard against edge cases)
++            if n > 1 and bool((pos[1:] < pos[:-1]).any()):
++                order = torch.argsort(pos)
++                w = w[order]
++                pos = pos[order]
++            local = torch.searchsorted(pos, bounds)
++            slab_off[e] = (local + cursor).to(torch.int32)
++            # Store bit-exact uint32 inside int32 tensor for CUDA kernel
++            parts.append(w.to(torch.uint32).view(torch.int32))
++            cursor += n
++        else:
++            slab_off[e].fill_(cursor)
++    flat_exc = torch.cat(parts) if parts else torch.empty((0,), dtype=torch.int32)
++    return flat_exc.to(device).contiguous(), slab_off.to(device).contiguous()
++
++
++def decode_csf_scales(
++    csf: CsfExpertScales,
++    s13: torch.Tensor,
++    s2: torch.Tensor,
++    unique_ids: torch.Tensor | None = None,
++    unique_count: torch.Tensor | None = None,
++    ids: torch.Tensor | None = None,
++) -> None:
++    """Decode `csf` into CUTLASS-swizzled `s13` and `s2`.
++
++    When `ids` is given and `ids.numel() <= 256` (all decode and verify graphs), decodes only
++    the deduplicated active experts in `ids` (zero host sync, 100% CUDA-graph-capturable).
++    Otherwise decodes all experts (prefill).
++    """
++    mod = _module()
++    if ids is not None and ids.numel() <= 256:
++        mod.decode_csf_pair_active(
++            csf.fixed_13, csf.exc_13, csf.slab_off_13, s13, csf.r13, csf.c13,
++            csf.fixed_2, csf.exc_2, csf.slab_off_2, s2, csf.r2, csf.c2,
++            ids.contiguous(), unique_ids, unique_count,
++        )
++    else:
++        mod.decode_csf_pair_all(
++            csf.fixed_13, csf.exc_13, csf.slab_off_13, s13, csf.r13, csf.c13,
++            csf.fixed_2, csf.exc_2, csf.slab_off_2, s2, csf.r2, csf.c2,
++        )
+diff --git a/hibana/kernels/csrc/csf_decode.cu b/hibana/kernels/csrc/csf_decode.cu
+new file mode 100644
+index 0000000..a128e42
+--- /dev/null
++++ b/hibana/kernels/csrc/csf_decode.cu
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: Apache-2.0
++// Runtime NVFP4-CSF (codec 0) -> CUTLASS SM120 swizzled E4M3 block-scale decoder.
++//
++// Coalesced shared-memory staging of 128-row CSF slabs (8 x 16-row tiles) followed by
++// coalesced uint32 CUTLASS SM120 swizzled writes and per-slab exception overrides.
++
++#include <torch/extension.h>
++#include <c10/cuda/CUDAStream.h>
++
++#include <cstdint>
++
++namespace {
++
++constexpr int kMaxExperts = 1024;
++constexpr int kBitmapWords = kMaxExperts / 32;
++
++__global__ void dedup_experts_kernel(
++    const int32_t* __restrict__ ids,
++    const int32_t n_slots,
++    const int32_t num_experts,
++    int32_t* __restrict__ unique_ids,
++    int32_t* __restrict__ unique_count) {
++  __shared__ uint32_t bitmap[kBitmapWords];
++  __shared__ uint32_t count;
++
++  const int tid = threadIdx.x;
++  if (tid < kBitmapWords) bitmap[tid] = 0u;
++  if (tid == 0) count = 0u;
++  __syncthreads();
++
++  for (int i = tid; i < n_slots; i += blockDim.x) {
++    const int32_t e = ids[i];
++    if (e >= 0 && e < num_experts) {
++      const uint32_t word = static_cast<uint32_t>(e) >> 5;
++      const uint32_t bit = 1u << (static_cast<uint32_t>(e) & 31u);
++      const uint32_t prev = atomicOr(&bitmap[word], bit);
++      if ((prev & bit) == 0u) {
++        const uint32_t pos = atomicAdd(&count, 1u);
++        unique_ids[pos] = e;
++      }
++    }
++  }
++  __syncthreads();
++  if (tid == 0) {
++    *unique_count = static_cast<int32_t>(count);
++  }
++}
++
++__device__ __forceinline__ void decode_slab_device(
++    const uint8_t* __restrict__ fixed,
++    const uint32_t* __restrict__ exc,
++    const int32_t* __restrict__ slab_off,
++    uint8_t* __restrict__ out_u8,
++    uint8_t* __restrict__ smem,
++    const int32_t e,
++    const int32_t slab,
++    const int32_t R,
++    const int32_t C) {
++  const int tid = threadIdx.x;  // 0..127
++  const int half_c = C >> 1;
++  const int c_groups = C >> 2;
++  const int tile_bytes = 16 * (1 + half_c);
++  const int slab_fixed_bytes = 8 * tile_bytes;  // always a multiple of 16
++
++  // Coalesced 16-byte global->shared staging of this slab (8 consecutive 16-row tiles).
++  const int64_t slab_src_off =
++      (static_cast<int64_t>(e) * (R >> 4) + static_cast<int64_t>(slab) * 8) * tile_bytes;
++  const uint4* src16 = reinterpret_cast<const uint4*>(fixed + slab_src_off);
++  uint4* dst16 = reinterpret_cast<uint4*>(smem);
++  const int n_vec16 = slab_fixed_bytes >> 4;
++  for (int i = tid; i < n_vec16; i += 128) {
++    dst16[i] = __ldcs(src16 + i);
++  }
++  __syncthreads();
++
++  const int r_lo = tid >> 2;    // 0..31
++  const int r_hi = tid & 3;     // 0..3
++  const int local_row = r_hi * 32 + r_lo;  // 0..127 within this slab
++  const int local_tile = local_row >> 4;   // 0..7
++  const int rr = local_row & 15;
++
++  const uint8_t* tile_ptr = smem + local_tile * tile_bytes;
++  const uint32_t base_splat = static_cast<uint32_t>(tile_ptr[rr]) * 0x01010101u;
++  const uint16_t* row_nibbles16 = reinterpret_cast<const uint16_t*>(tile_ptr + 16 + rr * half_c);
++
++  const int64_t expert_out_u8 = static_cast<int64_t>(e) * R * C;
++  uint32_t* out_u32 = reinterpret_cast<uint32_t*>(out_u8 + expert_out_u8);
++  const int64_t slab_u32_base = static_cast<int64_t>(slab) * c_groups * 128;
++
++  for (int c_hi = 0; c_hi < c_groups; ++c_hi) {
++    uint32_t v = static_cast<uint32_t>(row_nibbles16[c_hi]);
++    v = (v | (v << 8)) & 0x00FF00FFu;
++    v = (v | (v << 4)) & 0x0F0F0F0Fu;
++    v += base_splat;
++    out_u32[slab_u32_base + static_cast<int64_t>(c_hi) * 128 + tid] = v;
++  }
++
++  __syncthreads();
++
++  const int slabs = R >> 7;
++  const int64_t off_idx = static_cast<int64_t>(e) * (slabs + 1) + slab;
++  const int32_t start = slab_off[off_idx];
++  const int32_t end = slab_off[off_idx + 1];
++  uint8_t* exp_out = out_u8 + expert_out_u8;
++
++  for (int32_t i = start + tid; i < end; i += 128) {
++    const uint32_t w = exc[i];
++    const uint32_t pos = w & 0xFFFFFFu;
++    const uint8_t val = static_cast<uint8_t>(w >> 24);
++    const uint32_t erow = pos / static_cast<uint32_t>(C);
++    const uint32_t ecol = pos % static_cast<uint32_t>(C);
++    const uint32_t swiz =
++        (((erow >> 7) * static_cast<uint32_t>(c_groups) + (ecol >> 2)) << 9) |
++        ((erow & 31u) << 4) |
++        (((erow & 127u) >> 5) << 2) |
++        (ecol & 3u);
++    exp_out[swiz] = val;
++  }
++}
++
++template <bool kActive>
++__global__ void __launch_bounds__(128) decode_csf_pair_kernel(
++    const uint8_t* __restrict__ fixed_13,
++    const uint32_t* __restrict__ exc_13,
++    const int32_t* __restrict__ slab_off_13,
++    uint8_t* __restrict__ out_13,
++    const int32_t R13,
++    const int32_t C13,
++    const uint8_t* __restrict__ fixed_2,
++    const uint32_t* __restrict__ exc_2,
++    const int32_t* __restrict__ slab_off_2,
++    uint8_t* __restrict__ out_2,
++    const int32_t R2,
++    const int32_t C2,
++    const int32_t* __restrict__ unique_ids,
++    const int32_t* __restrict__ unique_count) {
++  __shared__ __align__(16) uint8_t smem[12288];  // 12 KB (covers up to C=190; C13=160 uses 10368 B)
++  int32_t e;
++  if constexpr (kActive) {
++    if (blockIdx.x >= static_cast<uint32_t>(*unique_count)) return;
++    e = unique_ids[blockIdx.x];
++  } else {
++    e = static_cast<int32_t>(blockIdx.x);
++  }
++  const int32_t slabs_13 = R13 >> 7;
++  const int32_t by = static_cast<int32_t>(blockIdx.y);
++  if (by < slabs_13) {
++    decode_slab_device(fixed_13, exc_13, slab_off_13, out_13, smem, e, by, R13, C13);
++  } else {
++    decode_slab_device(fixed_2, exc_2, slab_off_2, out_2, smem, e, by - slabs_13, R2, C2);
++  }
++}
++
++}  // namespace
++
++void decode_csf_pair_active(
++    torch::Tensor fixed_13,
++    torch::Tensor exc_13,
++    torch::Tensor slab_off_13,
++    torch::Tensor out_13,
++    int64_t R13,
++    int64_t C13,
++    torch::Tensor fixed_2,
++    torch::Tensor exc_2,
++    torch::Tensor slab_off_2,
++    torch::Tensor out_2,
++    int64_t R2,
++    int64_t C2,
++    torch::Tensor ids,
++    torch::Tensor unique_ids,
++    torch::Tensor unique_count) {
++  const int32_t E = static_cast<int32_t>(fixed_13.size(0));
++  TORCH_CHECK(E <= kMaxExperts, "E exceeds kMaxExperts");
++  TORCH_CHECK(R13 % 128 == 0 && C13 % 4 == 0 && R2 % 128 == 0 && C2 % 4 == 0);
++  TORCH_CHECK(8 * 16 * (1 + C13 / 2) <= 12288 && 8 * 16 * (1 + C2 / 2) <= 12288);
++  const int32_t n_slots = static_cast<int32_t>(ids.numel());
++  const int32_t grid_x = n_slots < E ? n_slots : E;
++  const int32_t total_slabs = static_cast<int32_t>((R13 >> 7) + (R2 >> 7));
++  auto stream = c10::cuda::getCurrentCUDAStream();
++
++  dedup_experts_kernel<<<1, 256, 0, stream>>>(
++      ids.data_ptr<int32_t>(),
++      n_slots,
++      E,
++      unique_ids.data_ptr<int32_t>(),
++      unique_count.data_ptr<int32_t>());
++
++  dim3 grid(grid_x, total_slabs);
++  decode_csf_pair_kernel<true><<<grid, 128, 0, stream>>>(
++      fixed_13.data_ptr<uint8_t>(),
++      reinterpret_cast<const uint32_t*>(exc_13.data_ptr()),
++      slab_off_13.data_ptr<int32_t>(),
++      reinterpret_cast<uint8_t*>(out_13.data_ptr()),
++      static_cast<int32_t>(R13),
++      static_cast<int32_t>(C13),
++      fixed_2.data_ptr<uint8_t>(),
++      reinterpret_cast<const uint32_t*>(exc_2.data_ptr()),
++      slab_off_2.data_ptr<int32_t>(),
++      reinterpret_cast<uint8_t*>(out_2.data_ptr()),
++      static_cast<int32_t>(R2),
++      static_cast<int32_t>(C2),
++      unique_ids.data_ptr<int32_t>(),
++      unique_count.data_ptr<int32_t>());
++}
++
++void decode_csf_pair_all(
++    torch::Tensor fixed_13,
++    torch::Tensor exc_13,
++    torch::Tensor slab_off_13,
++    torch::Tensor out_13,
++    int64_t R13,
++    int64_t C13,
++    torch::Tensor fixed_2,
++    torch::Tensor exc_2,
++    torch::Tensor slab_off_2,
++    torch::Tensor out_2,
++    int64_t R2,
++    int64_t C2) {
++  const int32_t E = static_cast<int32_t>(fixed_13.size(0));
++  TORCH_CHECK(R13 % 128 == 0 && C13 % 4 == 0 && R2 % 128 == 0 && C2 % 4 == 0);
++  TORCH_CHECK(8 * 16 * (1 + C13 / 2) <= 12288 && 8 * 16 * (1 + C2 / 2) <= 12288);
++  const int32_t total_slabs = static_cast<int32_t>((R13 >> 7) + (R2 >> 7));
++  auto stream = c10::cuda::getCurrentCUDAStream();
++
++  dim3 grid(E, total_slabs);
++  decode_csf_pair_kernel<false><<<grid, 128, 0, stream>>>(
++      fixed_13.data_ptr<uint8_t>(),
++      reinterpret_cast<const uint32_t*>(exc_13.data_ptr()),
++      slab_off_13.data_ptr<int32_t>(),
++      reinterpret_cast<uint8_t*>(out_13.data_ptr()),
++      static_cast<int32_t>(R13),
++      static_cast<int32_t>(C13),
++      fixed_2.data_ptr<uint8_t>(),
++      reinterpret_cast<const uint32_t*>(exc_2.data_ptr()),
++      slab_off_2.data_ptr<int32_t>(),
++      reinterpret_cast<uint8_t*>(out_2.data_ptr()),
++      static_cast<int32_t>(R2),
++      static_cast<int32_t>(C2),
++      nullptr,
++      nullptr);
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++  m.def("decode_csf_pair_active", &decode_csf_pair_active, "Decode active experts CSF scales into CUTLASS SM120 swizzled layout");
++  m.def("decode_csf_pair_all", &decode_csf_pair_all, "Decode all experts CSF scales into CUTLASS SM120 swizzled layout");
++}
+diff --git a/hibana/kernels/csrc/mxfp8_gemv.cu b/hibana/kernels/csrc/mxfp8_gemv.cu
+new file mode 100644
+index 0000000..6e71e08
+--- /dev/null
++++ b/hibana/kernels/csrc/mxfp8_gemv.cu
+@@ -0,0 +1,538 @@
++// SPDX-License-Identifier: Apache-2.0
++// Small-M MXFP8 Linear kernels for SM120/SM121 (Blackwell GB10) + portable GEMV fallback.
++//
++// 1. mxfp8_tc_linear (M <= 32, N % 8 == 0, K % 128 == 0, SM120+/SM121+):
++//    Fused BF16 (+ optional SiLU / SiLU_MUL) -> MXFP8 E4M3 + UE8M0 quantize followed by a
++//    Blackwell hardware block-scaled Tensor Core skinny-M GEMM using
++//    `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0`.
++//    Reads CUTLASS-swizzled UE8M0 scales directly (one uint32_t load per 128 K-elements),
++//    transposes 64-byte coalesced uint4 weight loads in-register across 4-lane quads (4 XOR shuffles),
++//    and reduces in-block split-K via shared memory (zero global workspace, 100% CUDA-Graph safe).
++//
++// 2. mxfp8_gemv (M <= 4, K <= 8192, K % 32 == 0):
++//    Portable dynamic-SMEM CUDA GEMV fallback for shapes not divisible by 128 or pre-SM120 GPUs.
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <torch/extension.h>
++#include <c10/cuda/CUDAStream.h>
++
++#include <cstdint>
++
++namespace {
++
++constexpr uint32_t kMaxM = 4;
++constexpr uint32_t kMaxK = 8192;
++
++__device__ __forceinline__ uint32_t swizzle_offset(uint32_t r, uint32_t g, uint32_t g_pad_div4) {
++  return (((r >> 7) * g_pad_div4 + (g >> 2)) << 9) |
++         ((r & 31u) << 4) |
++         (((r & 127u) >> 5) << 2) |
++         (g & 3u);
++}
++
++// ---------- Path 1: SM120/SM121 Hardware MXFP8 Tensor Core Skinny-M GEMM (M <= 32) ----------
++
++template <int kAct>
++__global__ void __launch_bounds__(128) mxfp8_quantize_fast_kernel(
++    uint8_t* __restrict__ x_q,
++    uint8_t* __restrict__ x_sf,
++    const __nv_bfloat16* __restrict__ x,
++    const uint32_t M,
++    const uint32_t K,
++    const uint32_t G) {
++  const uint32_t grp = blockIdx.x * 4u + (threadIdx.x >> 5);
++  const uint32_t lane = threadIdx.x & 31u;
++  if (grp >= M * G) return;
++  const uint32_t m = grp / G;
++  const uint32_t g = grp % G;
++  const uint32_t k = (g << 5) + lane;
++
++  float xv;
++  if constexpr (kAct == 0) {
++    xv = __bfloat162float(x[static_cast<size_t>(m) * K + k]);
++  } else if constexpr (kAct == 1) {
++    const float v = __bfloat162float(x[static_cast<size_t>(m) * K + k]);
++    xv = __bfloat162float(__float2bfloat16(v / (1.0f + __expf(-v))));
++  } else {
++    const size_t base = static_cast<size_t>(m) * (2 * K);
++    const float gv = __bfloat162float(x[base + k]);
++    const float uv = __bfloat162float(x[base + K + k]);
++    xv = __bfloat162float(__float2bfloat16((gv / (1.0f + __expf(-gv))) * uv));
++  }
++
++  float amax = fabsf(xv);
++#pragma unroll
++  for (int off = 16; off > 0; off >>= 1) {
++    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
++  }
++  uint32_t e = 0u;
++  float inv_s = 0.0f;
++  const float r = amax * (1.0f / 448.0f);
++  if (r > 0.0f) {
++    const uint32_t bits = __float_as_uint(r);
++    e = (bits + 0x7FFFFFu) >> 23;
++    if (e > 254u) e = 254u;
++    if (e == 0u) e = 1u;
++    inv_s = (e <= 253u) ? __uint_as_float((254u - e) << 23) : (1.0f / __uint_as_float(e << 23));
++  }
++  const float qf = fminf(fmaxf(xv * inv_s, -448.0f), 448.0f);
++  x_q[static_cast<size_t>(m) * K + k] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(qf, __NV_SATFINITE, __NV_E4M3));
++  if (lane == 0u) {
++    x_sf[static_cast<size_t>(m) * G + g] = static_cast<uint8_t>(e);
++  }
++}
++
++__device__ __forceinline__ void transpose_quad_u4(
++    const uint4 wv, const uint32_t t,
++    uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3) {
++  const uint32_t p1 = (t & 1u) ? wv.x : wv.y;
++  const uint32_t p2 = (t & 1u) ? wv.z : wv.w;
++  const uint32_t r1 = __shfl_xor_sync(0xffffffff, p1, 1);
++  const uint32_t r2 = __shfl_xor_sync(0xffffffff, p2, 1);
++  const uint32_t a0 = (t & 1u) ? r1 : wv.x;
++  const uint32_t a1 = (t & 1u) ? wv.y : r1;
++  const uint32_t a2 = (t & 1u) ? r2 : wv.z;
++  const uint32_t a3 = (t & 1u) ? wv.w : r2;
++  const uint32_t q0 = (t & 2u) ? a0 : a2;
++  const uint32_t q1 = (t & 2u) ? a1 : a3;
++  const uint32_t s0 = __shfl_xor_sync(0xffffffff, q0, 2);
++  const uint32_t s1 = __shfl_xor_sync(0xffffffff, q1, 2);
++  o0 = (t & 2u) ? s0 : a0;
++  o1 = (t & 2u) ? s1 : a1;
++  o2 = (t & 2u) ? a2 : s0;
++  o3 = (t & 2u) ? a3 : s1;
++}
++
++template <int kByteId>
++__device__ __forceinline__ void mma_mxfp8_m16n8k32(
++    float (&d)[4],
++    const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3,
++    const uint32_t b0, const uint32_t b1,
++    const uint32_t sa, const uint32_t sb) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
++  asm volatile(
++    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
++    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
++    "%10, {%12, 0}, %11, {%12, 0};\n"
++    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb), "n"(kByteId));
++#endif
++}
++
++template <int kMTiles, int kNTiles, int kKWarps>
++__global__ void __launch_bounds__(kKWarps * 32) mxfp8_tc_skinny_kernel(
++    __nv_bfloat16* __restrict__ out,
++    const uint8_t* __restrict__ x_q,
++    const uint8_t* __restrict__ x_sf,
++    const uint8_t* __restrict__ w,
++    const uint8_t* __restrict__ w_scale_swiz,
++    const uint32_t M,
++    const uint32_t N,
++    const uint32_t K,
++    const uint32_t g_pad_div4) {
++  const uint32_t n_block = blockIdx.x * (kNTiles * 8u);
++  if (n_block >= N) return;
++
++  const uint32_t warp = threadIdx.x >> 5;
++  const uint32_t lane = threadIdx.x & 31u;
++  const uint32_t g = lane >> 2;
++  const uint32_t t = lane & 3u;
++  const uint32_t G = K >> 5;
++
++  float acc[kMTiles][kNTiles][4];
++#pragma unroll
++  for (int mt = 0; mt < kMTiles; ++mt)
++#pragma unroll
++    for (int nt = 0; nt < kNTiles; ++nt) {
++      acc[mt][nt][0] = 0.f; acc[mt][nt][1] = 0.f; acc[mt][nt][2] = 0.f; acc[mt][nt][3] = 0.f;
++    }
++
++  const uint8_t* w_ptr[kNTiles];
++#pragma unroll
++  for (int nt = 0; nt < kNTiles; ++nt) {
++    w_ptr[nt] = w + static_cast<size_t>(n_block + nt * 8u + g) * K;
++  }
++
++  bool ok0[kMTiles], ok1[kMTiles], ok_sc[kMTiles];
++  const uint8_t* x_r0[kMTiles];
++  const uint8_t* x_r1[kMTiles];
++  const uint8_t* xs_r[kMTiles];
++#pragma unroll
++  for (int mt = 0; mt < kMTiles; ++mt) {
++    const uint32_t r0 = mt * 16u + g;
++    const uint32_t r1 = r0 + 8u;
++    ok0[mt] = r0 < M;
++    ok1[mt] = r1 < M;
++    x_r0[mt] = x_q + static_cast<size_t>(ok0[mt] ? r0 : 0u) * K;
++    x_r1[mt] = x_q + static_cast<size_t>(ok1[mt] ? r1 : 0u) * K;
++    const uint32_t r_sc = mt * 16u + g + (t == 1u ? 8u : 0u);
++    ok_sc[mt] = (t <= 1u) && (r_sc < M);
++    xs_r[mt] = x_sf + static_cast<size_t>(ok_sc[mt] ? r_sc : 0u) * G;
++  }
++
++  const uint32_t k_step = kKWarps * 128u;
++  uint32_t k = warp * 128u;
++  if (k < K) {
++    uint4 wlo_cur[kNTiles], whi_cur[kNTiles];
++    uint32_t sb_cur[kNTiles];
++    const uint32_t kg0 = k >> 5;
++#pragma unroll
++    for (int nt = 0; nt < kNTiles; ++nt) {
++      wlo_cur[nt] = __ldcs(reinterpret_cast<const uint4*>(w_ptr[nt] + k + t * 16u));
++      whi_cur[nt] = __ldcs(reinterpret_cast<const uint4*>(w_ptr[nt] + k + 64u + t * 16u));
++      sb_cur[nt] = (t == 0u)
++          ? *reinterpret_cast<const uint32_t*>(w_scale_swiz + swizzle_offset(n_block + nt * 8u + g, kg0, g_pad_div4))
++          : 0x7f7f7f7fu;
++    }
++
++    for (; k < K; k += k_step) {
++      const uint32_t kn = k + k_step;
++      uint4 wlo_nxt[kNTiles], whi_nxt[kNTiles];
++      uint32_t sb_nxt[kNTiles];
++      if (kn < K) {
++        const uint32_t kgn = kn >> 5;
++#pragma unroll
++        for (int nt = 0; nt < kNTiles; ++nt) {
++          wlo_nxt[nt] = __ldcs(reinterpret_cast<const uint4*>(w_ptr[nt] + kn + t * 16u));
++          whi_nxt[nt] = __ldcs(reinterpret_cast<const uint4*>(w_ptr[nt] + kn + 64u + t * 16u));
++          sb_nxt[nt] = (t == 0u)
++              ? *reinterpret_cast<const uint32_t*>(w_scale_swiz + swizzle_offset(n_block + nt * 8u + g, kgn, g_pad_div4))
++              : 0x7f7f7f7fu;
++        }
++      }
++
++      const uint32_t kg = k >> 5;
++      uint32_t sa[kMTiles];
++#pragma unroll
++      for (int mt = 0; mt < kMTiles; ++mt) {
++        sa[mt] = ok_sc[mt] ? *reinterpret_cast<const uint32_t*>(xs_r[mt] + kg) : 0x7f7f7f7fu;
++      }
++
++      uint32_t a0[kMTiles][4], a1[kMTiles][4], a2[kMTiles][4], a3[kMTiles][4];
++#pragma unroll
++      for (int mt = 0; mt < kMTiles; ++mt) {
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++          const uint32_t ks = k + s * 32u;
++          a0[mt][s] = ok0[mt] ? __ldg(reinterpret_cast<const uint32_t*>(x_r0[mt] + ks + t * 4u)) : 0u;
++          a1[mt][s] = ok1[mt] ? __ldg(reinterpret_cast<const uint32_t*>(x_r1[mt] + ks + t * 4u)) : 0u;
++          a2[mt][s] = ok0[mt] ? __ldg(reinterpret_cast<const uint32_t*>(x_r0[mt] + ks + 16u + t * 4u)) : 0u;
++          a3[mt][s] = ok1[mt] ? __ldg(reinterpret_cast<const uint32_t*>(x_r1[mt] + ks + 16u + t * 4u)) : 0u;
++        }
++      }
++
++#pragma unroll
++      for (int nt = 0; nt < kNTiles; ++nt) {
++        uint32_t b00, b01, b10, b11, b20, b21, b30, b31;
++        transpose_quad_u4(wlo_cur[nt], t, b00, b01, b10, b11);
++        transpose_quad_u4(whi_cur[nt], t, b20, b21, b30, b31);
++#pragma unroll
++        for (int mt = 0; mt < kMTiles; ++mt) {
++          mma_mxfp8_m16n8k32<0>(acc[mt][nt], a0[mt][0], a1[mt][0], a2[mt][0], a3[mt][0], b00, b01, sa[mt], sb_cur[nt]);
++          mma_mxfp8_m16n8k32<1>(acc[mt][nt], a0[mt][1], a1[mt][1], a2[mt][1], a3[mt][1], b10, b11, sa[mt], sb_cur[nt]);
++          mma_mxfp8_m16n8k32<2>(acc[mt][nt], a0[mt][2], a1[mt][2], a2[mt][2], a3[mt][2], b20, b21, sa[mt], sb_cur[nt]);
++          mma_mxfp8_m16n8k32<3>(acc[mt][nt], a0[mt][3], a1[mt][3], a2[mt][3], a3[mt][3], b30, b31, sa[mt], sb_cur[nt]);
++        }
++        wlo_cur[nt] = wlo_nxt[nt];
++        whi_cur[nt] = whi_nxt[nt];
++        sb_cur[nt] = sb_nxt[nt];
++      }
++    }
++  }
++
++  constexpr uint32_t kMMax = kMTiles * 16u;
++  constexpr uint32_t kNMax = kNTiles * 8u;
++  __shared__ float smem[kKWarps][kMMax][kNMax];
++#pragma unroll
++  for (int mt = 0; mt < kMTiles; ++mt) {
++#pragma unroll
++    for (int nt = 0; nt < kNTiles; ++nt) {
++      smem[warp][mt * 16u + g][nt * 8u + 2u * t] = acc[mt][nt][0];
++      smem[warp][mt * 16u + g][nt * 8u + 2u * t + 1u] = acc[mt][nt][1];
++      smem[warp][mt * 16u + g + 8u][nt * 8u + 2u * t] = acc[mt][nt][2];
++      smem[warp][mt * 16u + g + 8u][nt * 8u + 2u * t + 1u] = acc[mt][nt][3];
++    }
++  }
++  __syncthreads();
++
++  const uint32_t total = M * kNMax;
++  for (uint32_t idx = threadIdx.x; idx < total; idx += kKWarps * 32u) {
++    const uint32_t m = idx / kNMax;
++    const uint32_t nc = idx % kNMax;
++    float sum = 0.f;
++#pragma unroll
++    for (int w_i = 0; w_i < kKWarps; ++w_i) sum += smem[w_i][m][nc];
++    out[static_cast<size_t>(m) * N + n_block + nc] = __float2bfloat16(sum);
++  }
++}
++
++// ---------- Path 2: Portable Dynamic-SMEM MXFP8 GEMV Fallback (M <= 4) ----------
++
++__device__ __forceinline__ float dot16(const float4 wv, const float4 xv) {
++  const __nv_fp8x2_e4m3* w2 = reinterpret_cast<const __nv_fp8x2_e4m3*>(&wv);
++  const __nv_fp8x2_e4m3* x2 = reinterpret_cast<const __nv_fp8x2_e4m3*>(&xv);
++  float acc = 0.0f;
++#pragma unroll
++  for (int i = 0; i < 8; ++i) {
++    const float2 w01 = static_cast<float2>(w2[i]);
++    const float2 x01 = static_cast<float2>(x2[i]);
++    acc = fmaf(w01.x, x01.x, acc);
++    acc = fmaf(w01.y, x01.y, acc);
++  }
++  return acc;
++}
++
++template <uint32_t kRows, uint32_t kNumWarps, uint32_t M, int kAct>
++__global__ void __launch_bounds__(kNumWarps * 32) mxfp8_gemv_kernel(
++    __nv_bfloat16* __restrict__ out,
++    const __nv_bfloat16* __restrict__ x,
++    const uint8_t* __restrict__ w,
++    const uint8_t* __restrict__ w_scale_swiz,
++    const uint32_t N,
++    const uint32_t K,
++    const uint32_t g_pad_div4) {
++  extern __shared__ uint8_t smem[];
++  const uint32_t G = K >> 5;
++  uint8_t* sx = smem;
++  float* sx_sc_f = reinterpret_cast<float*>(smem + M * K);
++
++  const uint32_t tid = threadIdx.x;
++  const uint32_t warp = tid >> 5;
++  const uint32_t lane = tid & 31u;
++
++  const uint32_t total_groups = M * G;
++  for (uint32_t grp = warp; grp < total_groups; grp += kNumWarps) {
++    const uint32_t m = grp / G;
++    const uint32_t g = grp % G;
++    const uint32_t k = (g << 5) + lane;
++    float xv;
++    if constexpr (kAct == 0) {
++      xv = __bfloat162float(x[static_cast<size_t>(m) * K + k]);
++    } else if constexpr (kAct == 1) {
++      const float v = __bfloat162float(x[static_cast<size_t>(m) * K + k]);
++      xv = __bfloat162float(__float2bfloat16(v / (1.0f + __expf(-v))));
++    } else {
++      const size_t base = static_cast<size_t>(m) * (2 * K);
++      const float gv = __bfloat162float(x[base + k]);
++      const float uv = __bfloat162float(x[base + K + k]);
++      xv = __bfloat162float(__float2bfloat16((gv / (1.0f + __expf(-gv))) * uv));
++    }
++    float amax = fabsf(xv);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
++    }
++    uint32_t e = 0u;
++    float inv_s = 0.0f;
++    const float r = amax * (1.0f / 448.0f);
++    if (r > 0.0f) {
++      const uint32_t bits = __float_as_uint(r);
++      e = (bits + 0x7FFFFFu) >> 23;
++      if (e > 254u) e = 254u;
++      if (e == 0u) e = 1u;
++      inv_s = (e <= 253u) ? __uint_as_float((254u - e) << 23) : (1.0f / __uint_as_float(e << 23));
++    }
++    const float qf = fminf(fmaxf(xv * inv_s, -448.0f), 448.0f);
++    sx[m * K + k] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(qf, __NV_SATFINITE, __NV_E4M3));
++    if (lane == 0u) {
++      sx_sc_f[m * G + g] = __uint_as_float(e << 23);
++    }
++  }
++  __syncthreads();
++
++  const uint32_t r0 = (blockIdx.x * kNumWarps + warp) * kRows;
++  if (r0 >= N) return;
++
++  float acc[kRows][M];
++#pragma unroll
++  for (uint32_t r = 0; r < kRows; ++r) {
++#pragma unroll
++    for (uint32_t m = 0; m < M; ++m) acc[r][m] = 0.0f;
++  }
++
++  const uint32_t even_lane = lane & ~1u;
++  const bool is_even = (lane & 1u) == 0u;
++
++  for (uint32_t k_base = 0u; k_base < K; k_base += 512u) {
++    const uint32_t k = k_base + lane * 16u;
++    const bool valid = k < K;
++    const uint32_t g = k >> 5;
++    float4 xv[M];
++    float xsc_f[M];
++    if (valid) {
++#pragma unroll
++      for (uint32_t m = 0; m < M; ++m) {
++        xv[m] = *reinterpret_cast<const float4*>(sx + m * K + k);
++        xsc_f[m] = sx_sc_f[m * G + g];
++      }
++    }
++#pragma unroll
++    for (uint32_t r = 0; r < kRows; ++r) {
++      const uint32_t row = r0 + r;
++      if (row < N) {
++        uint32_t wsc_u = 0u;
++        if (valid && is_even) {
++          wsc_u = static_cast<uint32_t>(w_scale_swiz[swizzle_offset(row, g, g_pad_div4)]);
++        }
++        wsc_u = __shfl_sync(0xffffffff, wsc_u, even_lane);
++        if (valid) {
++          const float4 wv = __ldcs(reinterpret_cast<const float4*>(w + static_cast<size_t>(row) * K + k));
++          const float wsc_f = __uint_as_float(wsc_u << 23);
++#pragma unroll
++          for (uint32_t m = 0; m < M; ++m) {
++            acc[r][m] = fmaf(dot16(wv, xv[m]), wsc_f * xsc_f[m], acc[r][m]);
++          }
++        }
++      }
++    }
++  }
++
++#pragma unroll
++  for (uint32_t r = 0; r < kRows; ++r) {
++    const uint32_t row = r0 + r;
++    if (row < N) {
++#pragma unroll
++      for (uint32_t m = 0; m < M; ++m) {
++        float v = acc[r][m];
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++          v += __shfl_down_sync(0xffffffff, v, off);
++        }
++        if (lane == 0u) {
++          out[static_cast<size_t>(m) * N + row] = __float2bfloat16(v);
++        }
++      }
++    }
++  }
++}
++
++template <uint32_t M, int kAct>
++void launch_gemv_act(
++    __nv_bfloat16* out, const __nv_bfloat16* x, const uint8_t* w, const uint8_t* w_scale_swiz,
++    uint32_t N, uint32_t K, uint32_t g_pad_div4, size_t smem_bytes, cudaStream_t stream) {
++  constexpr uint32_t kNumWarps = (M == 1) ? 8 : 4;
++  constexpr uint32_t kRows = 2;
++  const uint32_t blocks = (N + kNumWarps * kRows - 1) / (kNumWarps * kRows);
++  mxfp8_gemv_kernel<kRows, kNumWarps, M, kAct><<<blocks, kNumWarps * 32, smem_bytes, stream>>>(
++      out, x, w, w_scale_swiz, N, K, g_pad_div4);
++}
++
++template <uint32_t M>
++void dispatch_gemv_act(
++    int64_t act, __nv_bfloat16* out, const __nv_bfloat16* x, const uint8_t* w, const uint8_t* w_scale_swiz,
++    uint32_t N, uint32_t K, uint32_t g_pad_div4, size_t smem_bytes, cudaStream_t stream) {
++  if (act == 0) {
++    launch_gemv_act<M, 0>(out, x, w, w_scale_swiz, N, K, g_pad_div4, smem_bytes, stream);
++  } else if (act == 1) {
++    launch_gemv_act<M, 1>(out, x, w, w_scale_swiz, N, K, g_pad_div4, smem_bytes, stream);
++  } else {
++    launch_gemv_act<M, 2>(out, x, w, w_scale_swiz, N, K, g_pad_div4, smem_bytes, stream);
++  }
++}
++
++}  // namespace
++
++torch::Tensor mxfp8_tc_linear(
++    torch::Tensor x,
++    torch::Tensor w,
++    torch::Tensor w_scale_swiz,
++    int64_t act) {
++  TORCH_CHECK(x.is_cuda() && w.is_cuda() && w_scale_swiz.is_cuda());
++  TORCH_CHECK(x.dtype() == at::kBFloat16 && w.dtype() == at::kFloat8_e4m3fn && w_scale_swiz.dtype() == at::kByte);
++  TORCH_CHECK(x.is_contiguous() && w.is_contiguous() && w_scale_swiz.is_contiguous());
++  const uint32_t M = x.size(0);
++  const uint32_t N = w.size(0);
++  const uint32_t K = w.size(1);
++  TORCH_CHECK(M >= 1 && M <= 32, "mxfp8_tc_linear requires 1 <= M <= 32");
++  TORCH_CHECK((N % 8) == 0 && (K % 128) == 0, "mxfp8_tc_linear requires N % 8 == 0 and K % 128 == 0");
++  TORCH_CHECK(act >= 0 && act <= 2, "act must be 0, 1, or 2");
++  TORCH_CHECK(x.size(1) == (act == 2 ? 2 * K : K), "x width mismatch");
++
++  const uint32_t G = K >> 5;
++  const uint32_t g_pad_div4 = (G + 3u) >> 2;
++  auto stream = c10::cuda::getCurrentCUDAStream();
++
++  auto x_q = torch::empty({M, K}, x.options().dtype(at::kByte));
++  auto x_sf = torch::empty({M, G}, x.options().dtype(at::kByte));
++  const uint32_t q_blocks = (M * G + 3u) >> 2;
++  if (act == 0) {
++    mxfp8_quantize_fast_kernel<0><<<q_blocks, 128, 0, stream>>>(
++        x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(),
++        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, K, G);
++  } else if (act == 1) {
++    mxfp8_quantize_fast_kernel<1><<<q_blocks, 128, 0, stream>>>(
++        x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(),
++        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, K, G);
++  } else {
++    mxfp8_quantize_fast_kernel<2><<<q_blocks, 128, 0, stream>>>(
++        x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(),
++        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, K, G);
++  }
++
++  auto out = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
++  const uint32_t grid = N >> 3;  // kNTiles == 1 (8 rows/block)
++  const uint32_t k_chunks = K >> 7;
++  // Choose in-block split-K warps matching K chunks & shape:
++  //   K == 640 (5 chunks): 5 warps (zero idle warps!)
++  //   Small N (< 2560, e.g. Shared_up N=1280) or K < 1024: 4 warps (higher SM occupancy)
++  //   Large trunk projections (N >= 2560, K >= 1024): 8 warps (220-239 GB/s streaming!)
++  const uint32_t k_warps = (k_chunks == 5u) ? 5u : ((N >= 2560u && k_chunks >= 8u) ? 8u : 4u);
++
++#define LAUNCH_TC(MT, KW) \
++  mxfp8_tc_skinny_kernel<MT, 1, KW><<<grid, KW * 32, 0, stream>>>( \
++      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), \
++      x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(), \
++      reinterpret_cast<const uint8_t*>(w.data_ptr()), \
++      w_scale_swiz.data_ptr<uint8_t>(), M, N, K, g_pad_div4)
++
++  if (M <= 16u) {
++    if (k_warps == 8u) { LAUNCH_TC(1, 8); }
++    else if (k_warps == 5u) { LAUNCH_TC(1, 5); }
++    else { LAUNCH_TC(1, 4); }
++  } else {
++    if (k_warps == 8u) { LAUNCH_TC(2, 8); }
++    else if (k_warps == 5u) { LAUNCH_TC(2, 5); }
++    else { LAUNCH_TC(2, 4); }
++  }
++#undef LAUNCH_TC
++  return out;
++}
++
++torch::Tensor mxfp8_gemv(
++    torch::Tensor x,
++    torch::Tensor w,
++    torch::Tensor w_scale_swiz,
++    int64_t act) {
++  TORCH_CHECK(x.is_cuda() && w.is_cuda() && w_scale_swiz.is_cuda());
++  TORCH_CHECK(x.dtype() == at::kBFloat16 && w.dtype() == at::kFloat8_e4m3fn && w_scale_swiz.dtype() == at::kByte);
++  TORCH_CHECK(x.is_contiguous() && w.is_contiguous() && w_scale_swiz.is_contiguous());
++  const uint32_t M = x.size(0);
++  const uint32_t N = w.size(0);
++  const uint32_t K = w.size(1);
++  TORCH_CHECK(M >= 1 && M <= kMaxM, "mxfp8_gemv requires 1 <= M <= 4");
++  TORCH_CHECK(K % 32 == 0 && K <= kMaxK, "mxfp8_gemv requires K % 32 == 0 and K <= 8192");
++  TORCH_CHECK(act >= 0 && act <= 2, "act must be 0, 1, or 2");
++  TORCH_CHECK(x.size(1) == (act == 2 ? 2 * K : K), "x width mismatch");
++
++  auto out = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
++  const uint32_t G = K >> 5;
++  const uint32_t g_pad_div4 = (G + 3u) >> 2;
++  const size_t smem_bytes = static_cast<size_t>(M) * K + static_cast<size_t>(M) * G * sizeof(float);
++  auto stream = c10::cuda::getCurrentCUDAStream();
++  auto* out_p = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  const auto* x_p = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
++  const auto* w_p = reinterpret_cast<const uint8_t*>(w.data_ptr());
++  const auto* s_p = w_scale_swiz.data_ptr<uint8_t>();
++
++  if (M == 1) dispatch_gemv_act<1>(act, out_p, x_p, w_p, s_p, N, K, g_pad_div4, smem_bytes, stream);
++  else if (M == 2) dispatch_gemv_act<2>(act, out_p, x_p, w_p, s_p, N, K, g_pad_div4, smem_bytes, stream);
++  else if (M == 3) dispatch_gemv_act<3>(act, out_p, x_p, w_p, s_p, N, K, g_pad_div4, smem_bytes, stream);
++  else dispatch_gemv_act<4>(act, out_p, x_p, w_p, s_p, N, K, g_pad_div4, smem_bytes, stream);
++  return out;
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++  m.def("mxfp8_tc_linear", &mxfp8_tc_linear, "SM120/SM121 hardware MXFP8 Tensor Core skinny-M linear (M <= 32)");
++  m.def("mxfp8_gemv", &mxfp8_gemv, "Portable dynamic-SMEM MXFP8 GEMV fallback (M <= 4)");
++}
+diff --git a/hibana/kernels/csrc/nvfp4_w4a16_moe.cu b/hibana/kernels/csrc/nvfp4_w4a16_moe.cu
+new file mode 100644
+index 0000000..8d5ae56
+--- /dev/null
++++ b/hibana/kernels/csrc/nvfp4_w4a16_moe.cu
+@@ -0,0 +1,216 @@
++// SPDX-License-Identifier: Apache-2.0
++// Fast W4A16_NVFP4 routed expert GEMV for Flash-Next MTP draft experts (v2).
++//
++// Dynamic shared memory (exact K*4 bytes for high occupancy on both up/gate K=2560 and down K=640),
++// 16-byte coalesced uint4 weight loads (32 E2M1 nibbles + 2 E4M3 scales per lane per iteration),
++// 2 output rows per warp (halves SMEM x-reload overhead), and Blackwell native hardware
++// __nv_cvt_fp4x2_to_halfraw2 E2M1 decoding with portable pre-Blackwell fallback.
++
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_fp8.h>
++#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
++#include <cuda_fp4.h>
++#define HIBANA_HAS_CUDA_FP4_H 1
++#else
++#define HIBANA_HAS_CUDA_FP4_H 0
++#endif
++#include <torch/extension.h>
++#include <c10/cuda/CUDAStream.h>
++
++#include <cstdint>
++
++namespace {
++
++constexpr uint32_t kNumWarps = 8;
++constexpr uint32_t kRowsPerWarp = 2;
++constexpr uint32_t kMaxK = 4096;
++
++#if !(HIBANA_HAS_CUDA_FP4_H && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000)
++__device__ __forceinline__ float decode_e2m1_fallback(uint32_t c) {
++  const uint32_t sign = (c & 8u) << 28;
++  const uint32_t mag = c & 7u;
++  uint32_t exp_mant;
++  if (mag >= 2u) {
++    exp_mant = (((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22);
++  } else {
++    exp_mant = (mag == 1u) ? (126u << 23) : 0u;
++  }
++  return __uint_as_float(sign | exp_mant);
++}
++#endif
++
++__device__ __forceinline__ void fma_fp4x2(uint32_t byte_val, float xa, float xb, float& d) {
++#if HIBANA_HAS_CUDA_FP4_H && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
++  const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte_val), __NV_E2M1);
++  const float2 f = __half22float2(__half2(hr));
++  d = fmaf(f.x, xa, d);
++  d = fmaf(f.y, xb, d);
++#else
++  d = fmaf(decode_e2m1_fallback(byte_val & 15u), xa, d);
++  d = fmaf(decode_e2m1_fallback((byte_val >> 4) & 15u), xb, d);
++#endif
++}
++
++__device__ __forceinline__ float dot16_fp4(uint32_t p0, uint32_t p1, const float* sx_ptr) {
++  const float4 x0 = *reinterpret_cast<const float4*>(sx_ptr);
++  const float4 x1 = *reinterpret_cast<const float4*>(sx_ptr + 4);
++  const float4 x2 = *reinterpret_cast<const float4*>(sx_ptr + 8);
++  const float4 x3 = *reinterpret_cast<const float4*>(sx_ptr + 12);
++  float d = 0.0f;
++  fma_fp4x2(p0 & 0xFFu, x0.x, x0.y, d);
++  fma_fp4x2((p0 >> 8) & 0xFFu, x0.z, x0.w, d);
++  fma_fp4x2((p0 >> 16) & 0xFFu, x1.x, x1.y, d);
++  fma_fp4x2((p0 >> 24) & 0xFFu, x1.z, x1.w, d);
++  fma_fp4x2(p1 & 0xFFu, x2.x, x2.y, d);
++  fma_fp4x2((p1 >> 8) & 0xFFu, x2.z, x2.w, d);
++  fma_fp4x2((p1 >> 16) & 0xFFu, x3.x, x3.y, d);
++  fma_fp4x2((p1 >> 24) & 0xFFu, x3.z, x3.w, d);
++  return d;
++}
++
++template <int kAct>
++__global__ void __launch_bounds__(kNumWarps * 32) nvfp4_w4a16_expert_gemv_kernel(
++    __nv_bfloat16* __restrict__ out,
++    const uint8_t* __restrict__ w,         // [E, N, K/2]
++    const uint8_t* __restrict__ s,         // [E, N, K/16] (float8_e4m3fn)
++    const float* __restrict__ g2,          // [E]
++    const __nv_bfloat16* __restrict__ x,   // [M_in, K] or [M_in, 2K]
++    const int32_t* __restrict__ idx,       // [R]
++    const uint32_t N,
++    const uint32_t K,
++    const uint32_t x_div) {
++  extern __shared__ float sx[];
++
++  const uint32_t r = blockIdx.x;
++  const uint32_t tid = threadIdx.x;
++  const uint32_t warp = tid >> 5;
++  const uint32_t lane = tid & 31u;
++
++  const uint32_t xr = r / x_div;
++  if constexpr (kAct == 0) {
++    const __nv_bfloat16* x_row = x + static_cast<size_t>(xr) * K;
++    for (uint32_t k = tid; k < K; k += kNumWarps * 32) {
++      sx[k] = __bfloat162float(x_row[k]);
++    }
++  } else {
++    const __nv_bfloat16* x_row = x + static_cast<size_t>(xr) * (2 * K);
++    for (uint32_t k = tid; k < K; k += kNumWarps * 32) {
++      const float gv = __bfloat162float(x_row[k]);
++      const float uv = __bfloat162float(x_row[K + k]);
++      sx[k] = (gv / (1.0f + __expf(-gv))) * uv;
++    }
++  }
++  __syncthreads();
++
++  const uint32_t row0 = (blockIdx.y * kNumWarps + warp) * kRowsPerWarp;
++  if (row0 >= N) return;
++
++  const int32_t e = idx[r];
++  const float g2_e = g2[e];
++  const uint32_t k_half = K >> 1;
++  const uint32_t k_grp = K >> 4;
++  const uint32_t k_pairs = K >> 5;
++
++  float acc[kRowsPerWarp];
++#pragma unroll
++  for (uint32_t rr = 0; rr < kRowsPerWarp; ++rr) acc[rr] = 0.0f;
++
++  // Coalesced 16-byte uint4 loads (32 E2M1 elements = 2 16-elem groups per lane per iter).
++  for (uint32_t p = lane; p < k_pairs; p += 32u) {
++    const uint32_t k_off = p << 5;
++#pragma unroll
++    for (uint32_t rr = 0; rr < kRowsPerWarp; ++rr) {
++      const uint32_t row = row0 + rr;
++      if (row < N) {
++        const uint8_t* w_row = w + (static_cast<size_t>(e) * N + row) * k_half;
++        const uint8_t* s_row = s + (static_cast<size_t>(e) * N + row) * k_grp;
++        const uint4 packed = __ldcs(reinterpret_cast<const uint4*>(w_row + (p << 4)));
++        const uint16_t sc2 = *reinterpret_cast<const uint16_t*>(s_row + (p << 1));
++        const __nv_fp8x2_e4m3 sc_fp8 = *reinterpret_cast<const __nv_fp8x2_e4m3*>(&sc2);
++        const float2 sc = static_cast<float2>(sc_fp8);
++        acc[rr] = fmaf(dot16_fp4(packed.x, packed.y, sx + k_off), sc.x, acc[rr]);
++        acc[rr] = fmaf(dot16_fp4(packed.z, packed.w, sx + k_off + 16u), sc.y, acc[rr]);
++      }
++    }
++  }
++
++  // Tail group if K % 32 == 16.
++  if ((k_grp & 1u) != 0u && lane == 0u) {
++    const uint32_t g = k_grp - 1u;
++#pragma unroll
++    for (uint32_t rr = 0; rr < kRowsPerWarp; ++rr) {
++      const uint32_t row = row0 + rr;
++      if (row < N) {
++        const uint8_t* w_row = w + (static_cast<size_t>(e) * N + row) * k_half;
++        const uint8_t* s_row = s + (static_cast<size_t>(e) * N + row) * k_grp;
++        const uint2 packed = __ldcs(reinterpret_cast<const uint2*>(w_row + (g << 3)));
++        const float sc = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(s_row + g));
++        acc[rr] = fmaf(dot16_fp4(packed.x, packed.y, sx + (g << 4)), sc, acc[rr]);
++      }
++    }
++  }
++
++#pragma unroll
++  for (uint32_t rr = 0; rr < kRowsPerWarp; ++rr) {
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++      acc[rr] += __shfl_down_sync(0xffffffff, acc[rr], off);
++    }
++    if (lane == 0u && row0 + rr < N) {
++      out[static_cast<size_t>(r) * N + row0 + rr] = __float2bfloat16(acc[rr] * g2_e);
++    }
++  }
++}
++
++}  // namespace
++
++torch::Tensor nvfp4_w4a16_expert_gemv(
++    torch::Tensor w,
++    torch::Tensor s,
++    torch::Tensor g2,
++    torch::Tensor x,
++    torch::Tensor idx,
++    int64_t x_div,
++    int64_t act) {
++  TORCH_CHECK(w.is_cuda() && s.is_cuda() && g2.is_cuda() && x.is_cuda() && idx.is_cuda());
++  TORCH_CHECK(w.dtype() == at::kByte && s.dtype() == at::kFloat8_e4m3fn && g2.dtype() == at::kFloat);
++  TORCH_CHECK(x.dtype() == at::kBFloat16 && idx.dtype() == at::kInt);
++  TORCH_CHECK(w.is_contiguous() && s.is_contiguous() && g2.is_contiguous() && x.is_contiguous() && idx.is_contiguous());
++  const uint32_t N = w.size(1);
++  const uint32_t K = w.size(2) * 2;
++  const uint32_t R = idx.numel();
++  TORCH_CHECK(K % 16 == 0 && K <= kMaxK, "K must be multiple of 16 and <= 4096");
++  TORCH_CHECK(act == 0 || act == 2, "act must be 0 (NONE) or 2 (SILU_MUL)");
++  TORCH_CHECK(x.size(1) == (act == 2 ? 2 * K : K), "x width mismatch");
++  auto out = torch::empty({R, N}, x.options().dtype(at::kBFloat16));
++  if (R == 0) return out;
++  constexpr uint32_t kRowsPerBlock = kNumWarps * kRowsPerWarp;
++  dim3 grid(R, (N + kRowsPerBlock - 1) / kRowsPerBlock);
++  const size_t smem_bytes = static_cast<size_t>(K) * sizeof(float);
++  auto stream = c10::cuda::getCurrentCUDAStream();
++  if (act == 0) {
++    nvfp4_w4a16_expert_gemv_kernel<0><<<grid, kNumWarps * 32, smem_bytes, stream>>>(
++        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
++        w.data_ptr<uint8_t>(),
++        reinterpret_cast<const uint8_t*>(s.data_ptr()),
++        g2.data_ptr<float>(),
++        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
++        idx.data_ptr<int32_t>(),
++        N, K, static_cast<uint32_t>(x_div));
++  } else {
++    nvfp4_w4a16_expert_gemv_kernel<2><<<grid, kNumWarps * 32, smem_bytes, stream>>>(
++        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
++        w.data_ptr<uint8_t>(),
++        reinterpret_cast<const uint8_t*>(s.data_ptr()),
++        g2.data_ptr<float>(),
++        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
++        idx.data_ptr<int32_t>(),
++        N, K, static_cast<uint32_t>(x_div));
++  }
++  return out;
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++  m.def("nvfp4_w4a16_expert_gemv", &nvfp4_w4a16_expert_gemv, "W4A16 NVFP4 routed expert GEMV (MTP)");
++}
+diff --git a/hibana/kernels/csrc/ple_gather.cpp b/hibana/kernels/csrc/ple_gather.cpp
+index 54597fe..dfff688 100644
+--- a/hibana/kernels/csrc/ple_gather.cpp
++++ b/hibana/kernels/csrc/ple_gather.cpp
+@@ -27,12 +27,15 @@ constexpr int64_t kRowsPerHelper = 16;  // rows per woken helper thread in the n
+ 
+ struct Job {
+   const int32_t* fds;
+-  const int64_t* offsets;  // byte offset of each shard's first row in its file
++  const int64_t* offsets;   // byte offset of each shard's first row in its file
++  const int64_t* offsets_b = nullptr;  // optional second per-row stream in same fd (NVFP4 PLE scales)
+   const int64_t* shard;
+   const int64_t* local;
+   uint8_t* out;
+   int64_t n;
+   int64_t row_bytes;
++  int64_t bytes_a = 0;      // when offsets_b != nullptr: first stream bytes (e.g. 80)
++  int64_t bytes_b = 0;      // when offsets_b != nullptr: second stream bytes (e.g. 10)
+   int64_t* missed;  // rows the non-blocking pass left, read blocking in the second pass
+   bool blocking = false;  // the second pass: next indexes `missed`
+   std::atomic<int64_t> nmissed{0};
+@@ -57,16 +60,19 @@ bool read_full(int fd, uint8_t* dst, int64_t size, int64_t off) {
+ 
+ void work(Job* job) {
+   const int64_t rb = job->row_bytes;
++  const bool paired = job->offsets_b != nullptr;
++  const int64_t ba = paired ? job->bytes_a : rb;
++  const int64_t bb = job->bytes_b;
+   int64_t hits = 0, misses = 0, errors = 0;
+   if (job->blocking) {  // one row at a time: each is an NVMe read
+     const int64_t m = job->nmissed.load();
+     for (int64_t k; (k = job->next.fetch_add(1)) < m;) {
+-      const int64_t i = job->missed[k], s = job->shard[i];
+-      if (read_full(job->fds[s], job->out + i * rb, rb, job->offsets[s] + job->local[i] * rb)) {
+-        ++misses;
+-      } else {
+-        ++errors;
++      const int64_t i = job->missed[k], s = job->shard[i], loc = job->local[i];
++      bool ok = read_full(job->fds[s], job->out + i * rb, ba, job->offsets[s] + loc * ba);
++      if (ok && paired) {
++        ok = read_full(job->fds[s], job->out + i * rb + ba, bb, job->offsets_b[s] + loc * bb);
+       }
++      if (ok) ++misses; else ++errors;
+     }
+   } else {
+     for (;;) {
+@@ -74,16 +80,28 @@ void work(Job* job) {
+       if (lo >= job->n) break;
+       int64_t hi = std::min(lo + kChunk, job->n);
+       for (int64_t i = lo; i < hi; ++i) {
+-        const int64_t s = job->shard[i];
+-        struct iovec iov = {job->out + i * rb, static_cast<size_t>(rb)};
+-        ssize_t r = g_nowait.load(std::memory_order_relaxed)
+-                        ? preadv2(job->fds[s], &iov, 1, job->offsets[s] + job->local[i] * rb, RWF_NOWAIT) : -1;
+-        if (r == rb) {
+-          ++hits;
++        const int64_t s = job->shard[i], loc = job->local[i];
++        if (!g_nowait.load(std::memory_order_relaxed)) {
++          job->missed[job->nmissed.fetch_add(1)] = i;
+           continue;
+         }
+-        if (r < 0 && errno == EOPNOTSUPP) g_nowait.store(false);
+-        // EAGAIN (not cached), a short read (a row across a page boundary, half cached): the blocking pass reads it
++        struct iovec iov_a = {job->out + i * rb, static_cast<size_t>(ba)};
++        ssize_t ra = preadv2(job->fds[s], &iov_a, 1, job->offsets[s] + loc * ba, RWF_NOWAIT);
++        if (ra == ba) {
++          if (!paired) {
++            ++hits;
++            continue;
++          }
++          struct iovec iov_b = {job->out + i * rb + ba, static_cast<size_t>(bb)};
++          ssize_t rb_got = preadv2(job->fds[s], &iov_b, 1, job->offsets_b[s] + loc * bb, RWF_NOWAIT);
++          if (rb_got == bb) {
++            ++hits;
++            continue;
++          }
++          if (rb_got < 0 && errno == EOPNOTSUPP) g_nowait.store(false);
++        } else if (ra < 0 && errno == EOPNOTSUPP) {
++          g_nowait.store(false);
++        }
+         job->missed[job->nmissed.fetch_add(1)] = i;
+       }
+     }
+@@ -184,6 +202,43 @@ std::vector<int64_t> gather(torch::Tensor fds, torch::Tensor offsets, torch::Ten
+ 
+ }  // namespace
+ 
++std::vector<int64_t> gather_pair(torch::Tensor fds, torch::Tensor offsets_a, torch::Tensor offsets_b,
++                                 torch::Tensor shard, torch::Tensor local, torch::Tensor out,
++                                 int64_t bytes_a, int64_t bytes_b, int64_t threads) {
++  TORCH_CHECK(fds.dtype() == torch::kInt32 && offsets_a.dtype() == torch::kInt64 && offsets_b.dtype() == torch::kInt64);
++  TORCH_CHECK(shard.dtype() == torch::kInt64 && local.dtype() == torch::kInt64);
++  TORCH_CHECK(out.dtype() == torch::kUInt8 && out.dim() == 2 && out.is_contiguous());
++  TORCH_CHECK(out.size(1) == bytes_a + bytes_b, "out width must equal bytes_a + bytes_b");
++  TORCH_CHECK(shard.numel() == out.size(0) && local.numel() == out.size(0));
++  TORCH_CHECK(fds.is_contiguous() && offsets_a.is_contiguous() && offsets_b.is_contiguous() && shard.is_contiguous() && local.is_contiguous());
++  Job job;
++  job.fds = fds.data_ptr<int32_t>();
++  job.offsets = offsets_a.data_ptr<int64_t>();
++  job.offsets_b = offsets_b.data_ptr<int64_t>();
++  job.shard = shard.data_ptr<int64_t>();
++  job.local = local.data_ptr<int64_t>();
++  job.out = out.data_ptr<uint8_t>();
++  job.n = out.size(0);
++  job.row_bytes = bytes_a + bytes_b;
++  job.bytes_a = bytes_a;
++  job.bytes_b = bytes_b;
++  std::vector<int64_t> missed(job.n);
++  job.missed = missed.data();
++  if (job.n > 0) {
++    pybind11::gil_scoped_release release;
++    Pool* p = pool(static_cast<int>(threads));
++    p->run(&job, static_cast<int>(std::min<int64_t>((job.n + kRowsPerHelper - 1) / kRowsPerHelper - 1, threads)));
++    const int64_t m = job.nmissed.load();
++    if (m > 0) {
++      job.blocking = true;
++      job.next = 0;
++      p->run(&job, static_cast<int>(std::min<int64_t>(m - 1, threads)));
++    }
++  }
++  return {job.hits.load(), job.misses.load(), job.errors.load()};
++}
++
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+   m.def("gather", &gather, "PLE rows from the host shards: preadv2(RWF_NOWAIT), blocking pread for the misses, a native pool");
++  m.def("gather_pair", &gather_pair, "Paired PLE rows (weight + block scales) from the host shards");
+ }
+diff --git a/hibana/kernels/mxfp8_gemv_cuda.py b/hibana/kernels/mxfp8_gemv_cuda.py
+new file mode 100644
+index 0000000..e5751ab
+--- /dev/null
++++ b/hibana/kernels/mxfp8_gemv_cuda.py
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: Apache-2.0
++"""SM120/SM121 hardware MXFP8 Tensor Core skinny-M GEMM (M<=32) + FlashInfer cuDNN prefill dispatch."""
++
++from __future__ import annotations
++
++import hashlib
++import os
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++
++_SRC = Path(__file__).resolve().parent / "csrc" / "mxfp8_gemv.cu"
++GEMV_MAX_K = 8192
++TC_MAX_ROWS = 32
++
++
++@lru_cache(maxsize=1)
++def _module():
++    from hibana.engine.config import current
++    from hibana.kernels.jit import load
++
++    arch = current().cuda_arch
++    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", arch)
++    revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
++    return load(
++        name=f"hibana_mxfp8_gemv_{revision}",
++        sources=[str(_SRC)],
++        extra_cuda_cflags=["-O3", "--use_fast_math"],
++        verbose=False,
++    )
++
++
++@lru_cache(maxsize=8)
++def _supports_mxfp8_tc(device_index: int) -> bool:
++    major, _ = torch.cuda.get_device_capability(device_index)
++    return major >= 12
++
++
++def mxfp8_gemv_cuda(x: torch.Tensor, w: torch.Tensor, w_scale_swiz: torch.Tensor, act: int = 0) -> torch.Tensor:
++    """x: BF16 [M<=4, K] (or [M<=4, 2K] for act=2 SILU_MUL), w: [N, K] fp8, w_scale_swiz: uint8 -> [M, N] bf16."""
++    return _module().mxfp8_gemv(x.contiguous(), w, w_scale_swiz, act)
++
++
++def mxfp8_tc_cuda(x: torch.Tensor, w: torch.Tensor, w_scale_swiz: torch.Tensor, act: int = 0) -> torch.Tensor:
++    """SM120/SM121 hardware mxf8f6f4 Tensor Core skinny-M GEMM for 1 <= M <= 32, N % 8 == 0, K % 128 == 0."""
++    return _module().mxfp8_tc_linear(x.contiguous(), w, w_scale_swiz, act)
++
++
++def mxfp8_linear(x: torch.Tensor, w: torch.Tensor, w_scale_swiz: torch.Tensor, act: int = 0) -> torch.Tensor:
++    """MXFP8 linear projection: SM120+ hardware MXFP8 TC kernel for M<=32, cuDNN MXFP8 GEMM for prefill."""
++    flat = x.reshape(-1, x.shape[-1])
++    rows = flat.shape[0]
++    n, k = w.shape
++    if (
++        1 <= rows <= TC_MAX_ROWS
++        and (n & 7) == 0
++        and (k & 127) == 0
++        and x.is_cuda
++        and _supports_mxfp8_tc(x.device.index)
++        and os.environ.get("HIBANA_MXFP8_TC", "1") != "0"
++    ):
++        out = mxfp8_tc_cuda(flat, w, w_scale_swiz, act)
++        return out.reshape(*x.shape[:-1], n)
++    use_gemv = (rows == 1) or (rows == 2 and n >= 2560 and k <= 4096 and act == 0)
++    if use_gemv and k <= GEMV_MAX_K and k % 32 == 0:
++        out = mxfp8_gemv_cuda(flat, w, w_scale_swiz, act)
++        return out.reshape(*x.shape[:-1], n)
++    from hibana.kernels import flashnext_fused as fk
++    if act == fk.ACT_SILU:
++        flat = torch.nn.functional.silu(flat)
++    elif act == fk.ACT_SILU_MUL:
++        flat = fk.silu_mul(flat)
++    import flashinfer
++    x_q, x_sf = flashinfer.mxfp8_quantize(flat.contiguous(), is_sf_swizzled_layout=True)
++    out = flashinfer.mm_mxfp8(x_q, w.T, x_sf, w_scale_swiz.reshape(-1), out_dtype=torch.bfloat16, backend="cudnn")
++    return out.reshape(*x.shape[:-1], n)
+diff --git a/hibana/kernels/nvfp4_w4a16_moe.py b/hibana/kernels/nvfp4_w4a16_moe.py
+new file mode 100644
+index 0000000..73caea5
+--- /dev/null
++++ b/hibana/kernels/nvfp4_w4a16_moe.py
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CUDA W4A16_NVFP4 routed expert GEMV for Flash-Next MTP draft experts."""
++
++from __future__ import annotations
++
++import hashlib
++import os
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++
++_SRC = Path(__file__).resolve().parent / "csrc" / "nvfp4_w4a16_moe.cu"
++
++
++@lru_cache(maxsize=1)
++def _module():
++    from hibana.engine.config import current
++    from hibana.kernels.jit import load
++
++    arch = current().cuda_arch
++    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", arch)
++    revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
++    return load(
++        name=f"hibana_nvfp4_w4a16_moe_{revision}",
++        sources=[str(_SRC)],
++        extra_cuda_cflags=["-O3", "--use_fast_math"],
++        verbose=False,
++    )
++
++
++def nvfp4_w4a16_expert_gemv(
++    w: torch.Tensor,
++    s: torch.Tensor,
++    g2: torch.Tensor,
++    x: torch.Tensor,
++    idx: torch.Tensor,
++    x_div: int = 1,
++    act: int = 0,
++) -> torch.Tensor:
++    """w [E, N, K/2] uint8, s [E, N, K/16] fp8_e4m3, g2 [E] fp32, x [M, K|2K] bf16, idx [R] int32 -> [R, N] bf16."""
++    return _module().nvfp4_w4a16_expert_gemv(w, s, g2, x.contiguous(), idx.to(torch.int32).contiguous(), x_div, act)
+diff --git a/hibana/kernels/ple_nvfp4.py b/hibana/kernels/ple_nvfp4.py
+new file mode 100644
+index 0000000..5835b02
+--- /dev/null
++++ b/hibana/kernels/ple_nvfp4.py
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Triton NVFP4 PLE row dequantizer: uint8 [..., 90] (80 packed FP4 + 10 E4M3 scales) -> bf16 [..., 160]."""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _e2m1_decode(c):
++    sign = tl.where((c & 8) != 0, -1.0, 1.0)
++    mag = c & 7
++    exp = (mag >> 1) & 3
++    mant = (mag & 1).to(tl.float32)
++    val = tl.where(
++        exp == 0,
++        0.5 * mant,
++        (1.0 + 0.5 * mant) * tl.where(exp == 1, 1.0, tl.where(exp == 2, 2.0, 4.0)),
++    )
++    return sign * val
++
++
++@triton.jit
++def _dequant_ple_nvfp4_kernel(
++    Rows,
++    Scale2,
++    Out,
++    n_rows,
++    PACKED_BYTES: tl.constexpr,  # 80
++    SCALE_BYTES: tl.constexpr,   # 10
++    ROW_BYTES: tl.constexpr,     # 90
++    OUT_DIM: tl.constexpr,       # 160
++    BLOCK: tl.constexpr,         # 128
++):
++    r = tl.program_id(0)
++    if r >= n_rows:
++        return
++    s2 = tl.load(Scale2).to(tl.float32)
++    idx = tl.arange(0, BLOCK)
++    mask = idx < PACKED_BYTES
++    base = r * ROW_BYTES
++    packed = tl.load(Rows + base + idx, mask=mask, other=0).to(tl.int32)
++    grp = idx >> 3  # 8 packed bytes = 16 elements = 1 scale group
++    sc_u8 = tl.load(Rows + base + PACKED_BYTES + grp, mask=mask, other=0)
++    sc = sc_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * s2
++    lo = _e2m1_decode(packed & 15) * sc
++    hi = _e2m1_decode((packed >> 4) & 15) * sc
++    out_base = r * OUT_DIM
++    tl.store(Out + out_base + idx * 2, lo.to(tl.bfloat16), mask=mask)
++    tl.store(Out + out_base + idx * 2 + 1, hi.to(tl.bfloat16), mask=mask)
++
++
++def dequant_ple_nvfp4(rows: torch.Tensor, scale_2: torch.Tensor) -> torch.Tensor:
++    """rows: uint8 [T, heads, 90] -> bf16 [T, heads * 160]."""
++    t, heads, rb = rows.shape
++    assert rb == 90, f"expected 90-byte NVFP4 PLE row (80 packed + 10 scales), got {rb}"
++    n_rows = t * heads
++    out = torch.empty((n_rows, 160), dtype=torch.bfloat16, device=rows.device)
++    if n_rows > 0:
++        _dequant_ple_nvfp4_kernel[(n_rows,)](
++            rows.reshape(n_rows, rb).contiguous(),
++            scale_2,
++            out,
++            n_rows,
++            PACKED_BYTES=80,
++            SCALE_BYTES=10,
++            ROW_BYTES=90,
++            OUT_DIM=160,
++            BLOCK=128,
++            num_warps=4,
++        )
++    return out.reshape(t, heads * 160)
+diff --git a/hibana/model/flashnext/config.py b/hibana/model/flashnext/config.py
+index 8ed6eee..9b8853a 100644
+--- a/hibana/model/flashnext/config.py
++++ b/hibana/model/flashnext/config.py
+@@ -1,9 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Pinned Qwen3.8-Flash-Next checkpoint and geometry (RadixArk's NVFP4 export of the preview)."""
+ 
+-MODEL_ID = "RadixArk/Qwen3.8-Flash-Next-NVFP4"
+-MODEL_REVISION = "7b719225242aacd3dbd3f9407468c2ee9a9d2594"
+-MODEL_CACHE_KEY = "models--RadixArk--Qwen3.8-Flash-Next-NVFP4"
++import os
++
++MODEL_ID = os.environ.get("HIBANA_FLASHNEXT_MODEL_ID") or "RadixArk/Qwen3.8-Flash-Next-NVFP4"
++MODEL_REVISION = os.environ.get("HIBANA_FLASHNEXT_MODEL_REVISION") or "7b719225242aacd3dbd3f9407468c2ee9a9d2594"
++MODEL_CACHE_KEY = os.environ.get("HIBANA_FLASHNEXT_CACHE_KEY") or ("models--" + MODEL_ID.replace("/", "--"))
+ MODEL_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
+ # Calibrated 3-bit trunk copies: fetched on first serve when $HIBANA_RESULTS/w3-checkpoints/flashnext-current
+ # is missing (public); when the fetch fails the launcher serves the FP8 trunk with a warning.
+diff --git a/hibana/model/flashnext/extras.py b/hibana/model/flashnext/extras.py
+index 94e0f87..8e7ffd5 100644
+--- a/hibana/model/flashnext/extras.py
++++ b/hibana/model/flashnext/extras.py
+@@ -92,7 +92,7 @@ class FlashNextExtras:
+         """`_verify_rows` column by column into `out` (device uint8 [B*(k+1), heads, row_bytes]): the pending
+         tokens' rows while the first draft step runs, drafted token j's while step j+1 runs (`DraftColumns`),
+         so only the last column's read follows the drafts. One upload from pinned memory."""
+-        from hibana.model.flashnext.ple import ROW_BYTES
++        row_bytes = self.ple.row_bytes
+         b, heads = len(reqs), self.ple.heads
+         if self.ple.resident is not None:  # the rows are in device memory: row ids per column, then one gather
+             ids = torch.empty((b, k + 1, heads), dtype=torch.int64)
+@@ -106,10 +106,10 @@ class FlashNextExtras:
+             out.copy_(self.ple.device_rows(ids.reshape(-1, heads)))
+             return
+         if self._staging is None or self._staging.shape[0] < b * (k + 1):
+-            self._staging = torch.empty((b * (k + 1), heads, ROW_BYTES), dtype=torch.uint8, pin_memory=self._staged is not None)
++            self._staging = torch.empty((b * (k + 1), heads, row_bytes), dtype=torch.uint8, pin_memory=self._staged is not None)
+         elif self._staged is not None:
+             self._staged.synchronize()  # the previous upload has read the staging rows (it precedes the last verify)
+-        host = self._staging[:b * (k + 1)].numpy().reshape(b, k + 1, heads, ROW_BYTES)
++        host = self._staging[:b * (k + 1)].numpy().reshape(b, k + 1, heads, row_bytes)
+         # each request's two tokens before the block, its pending token, then the drafted columns as they land
+         seqs = np.empty((b, k + 3), dtype=np.int64)
+         seqs[:, :3] = [self._history(r, r.context_len - 1) + [r.output_ids[-1]] for r in reqs]
+@@ -161,11 +161,10 @@ class FlashNextExtras:
+     # ---- CUDA graphs ----
+     def buffers(self, rows: int) -> FlashNextSideInputs:
+         """The static side inputs of a graph over `rows` rows."""
+-        from hibana.model.flashnext.ple import ROW_BYTES
+         d = self.device
+         side = FlashNextSideInputs()
+         if self.ple is not None:
+-            side.ple_rows = torch.zeros((rows, self.ple.heads, ROW_BYTES), dtype=torch.uint8, device=d)
++            side.ple_rows = torch.zeros((rows, self.ple.heads, self.ple.row_bytes), dtype=torch.uint8, device=d)
+         if self.budget:
+             side.qsa_members = torch.zeros((rows, self.ratio), dtype=torch.int32, device=d)
+             side.qsa_writes = torch.zeros(rows, dtype=torch.int32, device=d)
+diff --git a/hibana/model/flashnext/gdn.py b/hibana/model/flashnext/gdn.py
+index 762dead..79a2e9c 100644
+--- a/hibana/model/flashnext/gdn.py
++++ b/hibana/model/flashnext/gdn.py
+@@ -17,7 +17,7 @@ def _get_gdn_z_stream(device: torch.device) -> torch.cuda.Stream:
+     return _GDN_Z_STREAM
+ 
+ from hibana.kernels.fla.layernorm_gated import rms_norm_gated
+-from hibana.model.flashnext.linear import TrunkLinear
++from hibana.model.flashnext.linear import TrunkLinear, load_bf16_or_mxfp8
+ from hibana.model.gdn import GatedDeltaNet
+ from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
+ 
+@@ -41,9 +41,27 @@ class FlashNextGdn(GatedDeltaNet):
+         # a), whole heads of each, so a value head stays with its key head; out_proj is row-parallel.
+         qkv_heads = ColumnParallel((self.key_dim, self.key_dim, self.value_dim))
+         v_heads = ColumnParallel((self.num_v_heads,))
+-        self.in_qkv = TrunkLinear.load(w, [f"{prefix}.in_proj_qkv.weight"], device, precision, qkv_heads)  # [q | k | v] head-first
+-        self.in_z = TrunkLinear.load(w, [f"{prefix}.in_proj_z.weight"], device, precision, ColumnParallel((self.value_dim,)))
+-        self.in_ba = torch.cat([v_heads(w.get(f"{prefix}.in_proj_b.weight")), v_heads(w.get(f"{prefix}.in_proj_a.weight"))], dim=0).to(device)
++        from hibana.engine.config import current as _gdn_cfg
++        if (
++            not _gdn_cfg().w3_decode
++            and f"{prefix}.in_proj_qkv.weight_scale" in w
++            and f"{prefix}.in_proj_z.weight_scale" in w
++            and os.environ.get("HIBANA_GDN_FUSE_QKVZ", "1") != "0"
++        ):
++            qkvz_heads = ColumnParallel((self.key_dim, self.key_dim, self.value_dim, self.value_dim))
++            self.in_qkvz = TrunkLinear.load(
++                w, [f"{prefix}.in_proj_qkv.weight", f"{prefix}.in_proj_z.weight"], device, precision, qkvz_heads
++            )
++            self.in_qkv = None
++            self.in_z = None
++        else:
++            self.in_qkvz = None
++            self.in_qkv = TrunkLinear.load(w, [f"{prefix}.in_proj_qkv.weight"], device, precision, qkv_heads)  # [q | k | v] head-first
++            self.in_z = TrunkLinear.load(w, [f"{prefix}.in_proj_z.weight"], device, precision, ColumnParallel((self.value_dim,)))
++        self.in_ba = torch.cat([
++            load_bf16_or_mxfp8(w, f"{prefix}.in_proj_b.weight", device, v_heads),
++            load_bf16_or_mxfp8(w, f"{prefix}.in_proj_a.weight", device, v_heads),
++        ], dim=0).contiguous()
+         self.conv_weight = qkv_heads(w.get(f"{prefix}.conv1d.weight").view(-1, target.linear_conv_kernel)).contiguous().to(device)
+         self.A_log = v_heads(w.get(f"{prefix}.A_log")).to(device).float().contiguous()
+         self.dt_bias = v_heads(w.get(f"{prefix}.dt_bias")).to(device).contiguous()
+@@ -54,7 +72,8 @@ class FlashNextGdn(GatedDeltaNet):
+ 
+     @property
+     def bytes(self) -> int:
+-        return self.in_qkv.bytes + self.in_z.bytes + self.out.bytes + (self.in_ba.numel() + self.conv_weight.numel()) * 2
++        in_bytes = self.in_qkvz.bytes if self.in_qkvz is not None else (self.in_qkv.bytes + self.in_z.bytes)
++        return in_bytes + self.out.bytes + (self.in_ba.numel() + self.conv_weight.numel()) * 2
+ 
+     @property
+     def input_scale(self):
+@@ -62,7 +81,11 @@ class FlashNextGdn(GatedDeltaNet):
+ 
+     def _project(self, x: torch.Tensor, x_q: torch.Tensor | None = None):
+         rows = x.reshape(-1, x.shape[-1]).shape[0]
+-        if self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows):
++        if self.in_qkvz is not None:
++            qkvz = self.in_qkvz(x)
++            mixed_qkv = qkvz[..., :self.conv_dim].contiguous()
++            z = qkvz[..., self.conv_dim:].contiguous()
++        elif self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows):
+             # both 3-bit copies read the same input: quantize it once (the bits each call's own quantization gives)
+             from hibana.kernels import w3
+             flat = x.reshape(-1, x.shape[-1]).contiguous()
+@@ -77,7 +100,7 @@ class FlashNextGdn(GatedDeltaNet):
+ 
+     def verify(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
+         rows = x.reshape(-1, x.shape[-1]).shape[0]
+-        if not (x.is_cuda and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows) and os.environ.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0"):
++        if not (x.is_cuda and self.in_qkv is not None and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows) and os.environ.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0"):
+             return super().verify(x, ctx, x_q)
+         from hibana.kernels import w3
+         from hibana.kernels.verify_conv import verify_convolve
+diff --git a/hibana/model/flashnext/hyper.py b/hibana/model/flashnext/hyper.py
+index 1e1748c..017d83e 100644
+--- a/hibana/model/flashnext/hyper.py
++++ b/hibana/model/flashnext/hyper.py
+@@ -62,7 +62,7 @@ class HyperConnection:
+ 
+     @property
+     def bytes(self) -> int:
+-        return self.norm.numel() * 2 + self.down.bytes + self.up.bytes + (self.inject.bytes if self.inject is not None else 0)
++        return self.norm.numel() * self.norm.element_size() + self.down.bytes + self.up.bytes + (self.inject.bytes if self.inject is not None else 0)
+ 
+     def _wide(self, rows: int) -> bool:
+         from hibana.kernels import hyper_prefill
+diff --git a/hibana/model/flashnext/indexer.py b/hibana/model/flashnext/indexer.py
+index 2aaa0eb..90cce3e 100644
+--- a/hibana/model/flashnext/indexer.py
++++ b/hibana/model/flashnext/indexer.py
+@@ -35,7 +35,8 @@ class FlashNextIndexer:
+         self.eps = target.rms_norm_eps
+         self.rotary_dim, self.theta = target.rotary_dim, target.rope_theta
+         p = f"{prefix}.indexer"
+-        self.qk = w.get(f"{p}.index_qk_proj.weight").to(device)  # BF16 [5 * 128, hidden], as the checkpoint ships it
++        from hibana.model.flashnext.linear import load_bf16_or_mxfp8
++        self.qk = load_bf16_or_mxfp8(w, f"{p}.index_qk_proj.weight", device)  # BF16 [5 * 128, hidden]
+         self.q_norm = w.get(f"{p}.q_layernorm.weight").to(device)
+         self.k_norm = w.get(f"{p}.k_layernorm.weight").to(device)
+         self._prefill = None
+diff --git a/hibana/model/flashnext/linear.py b/hibana/model/flashnext/linear.py
+index af57842..daea76f 100644
+--- a/hibana/model/flashnext/linear.py
++++ b/hibana/model/flashnext/linear.py
+@@ -21,12 +21,31 @@ FP8_MAX = 448.0
+ GEMV_MAX_ROWS = 4
+ 
+ 
++def dequant_mxfp8(weight: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
++    """Exact MXFP8 dequantization: float8_e4m3fn [N, K] * 2^(scale_u8 [N, K/32] - 127) -> float32 [N, K]."""
++    sc_i32 = scale_u8.to(torch.int32)
++    sc_f32 = torch.where(sc_i32 == 0, torch.zeros_like(sc_i32, dtype=torch.float32), (sc_i32 << 23).view(torch.float32))
++    return weight.float() * sc_f32.repeat_interleave(32, dim=1)
++
++
++def load_bf16_or_mxfp8(w, name: str, device, shard: Shard = REPLICATED) -> torch.Tensor:
++    """Load a compact projection (`in_proj_a/b`, `index_qk_proj`) as BF16, dequantizing MXFP8 when present."""
++    wt = w.get(name)
++    sk = name[:-len(".weight")] + ".weight_scale" if name.endswith(".weight") else ""
++    if wt.dtype == torch.float8_e4m3fn and sk and sk in w:
++        sc = w.get(sk)
++        if sc.dtype == torch.uint8 and sc.ndim == 2 and sc.shape == (wt.shape[0], wt.shape[1] // 32):
++            return shard(dequant_mxfp8(wt.to(device), sc.to(device)).to(torch.bfloat16)).contiguous()
++    return shard(wt.to(device)).contiguous()
++
++
+ @dataclass
+ class TrunkLinear:
+-    weight: torch.Tensor  # [N, K] bf16, or float8_e4m3fn with `scale`
+-    scale: torch.Tensor | None = None  # [1, 1] fp32 weight scale (fp8 only)
++    weight: torch.Tensor  # [N, K] bf16, or float8_e4m3fn with `scale` or `mxfp8_scale`
++    scale: torch.Tensor | None = None  # [1, 1] fp32 weight scale (per-tensor fp8 only)
+     w3: object = None  # optional 3-bit decode copy (hibana.kernels.w3.W3Weight)
+     shard: Shard = REPLICATED  # which part of the checkpoint's matrix this rank holds (its 3-bit copy loads the same)
++    mxfp8_scale: torch.Tensor | None = None  # CUTLASS-swizzled uint8 UE8M0 block-32 scale (MXFP8 only)
+ 
+     @classmethod
+     def from_bf16(cls, weight: torch.Tensor, precision: str, shard: Shard = REPLICATED) -> "TrunkLinear":
+@@ -45,12 +64,30 @@ class TrunkLinear:
+     @classmethod
+     def load(cls, w, names: list[str], device, precision: str, shard: Shard = REPLICATED) -> "TrunkLinear":
+         """One projection, or several fused along the output dimension; `shard` keeps this rank's part."""
+-        parts = [w.get(n).to(device) for n in names]
+-        weight = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+         from hibana.engine.config import current
+         keep = current().trunk_keep_bf16
+         if keep and re.search(keep, names[0]):
+             precision = "bf16"
++        # Auto-detect native ModelOpt MXFP8 (float8_e4m3fn + uint8 UE8M0 group-32 weight_scale).
++        scale_names = [n[:-len(".weight")] + ".weight_scale" for n in names if n.endswith(".weight")]
++        if len(scale_names) == len(names) and all(sn in w for sn in scale_names):
++            parts_w = [w.get(n).to(device) for n in names]
++            parts_s = [w.get(sn).to(device) for sn in scale_names]
++            if parts_w[0].dtype == torch.float8_e4m3fn and parts_s[0].dtype == torch.uint8:
++                wt_full = parts_w[0] if len(parts_w) == 1 else torch.cat(parts_w, dim=0)
++                sc_full = parts_s[0] if len(parts_s) == 1 else torch.cat(parts_s, dim=0)
++                if precision == "bf16":
++                    return cls(shard(dequant_mxfp8(wt_full, sc_full).to(torch.bfloat16)).contiguous(), shard=shard)
++                from hibana.weights.modelopt import swizzle_block_scales
++                from hibana.weights.sharding import ROW_PARALLEL
++                wt_sh = shard(wt_full).contiguous()
++                if shard is ROW_PARALLEL:
++                    sc_sh = ROW_PARALLEL.cols(sc_full).contiguous()
++                else:
++                    sc_sh = shard(sc_full).contiguous()
++                return cls(wt_sh, scale=None, shard=shard, mxfp8_scale=swizzle_block_scales(sc_sh).contiguous())
++        parts = [w.get(n).to(device) for n in names]
++        weight = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+         return cls.from_bf16(weight, precision, shard)
+ 
+     @property
+@@ -63,9 +100,16 @@ class TrunkLinear:
+ 
+     @property
+     def bytes(self) -> int:
+-        return self.w3.bytes if self.w3 is not None else self.weight.numel() * self.weight.element_size()
++        if self.w3 is not None:
++            return self.w3.bytes
++        extra = self.mxfp8_scale.numel() if self.mxfp8_scale is not None else 0
++        return self.weight.numel() * self.weight.element_size() + extra
+ 
+     def dequantize(self) -> torch.Tensor:
++        if self.mxfp8_scale is not None:
++            from hibana.weights.modelopt import unswizzle_block_scales
++            sc = unswizzle_block_scales(self.mxfp8_scale.reshape(-1), self.out_features, self.in_features // 32)
++            return dequant_mxfp8(self.weight, sc)
+         return self.weight.float() * self.scale.float() if self.scale is not None else self.weight.float()
+ 
+     def _uses_w3(self, rows: int) -> bool:
+@@ -88,6 +132,9 @@ class TrunkLinear:
+             from hibana.kernels import w3
+             x_q, x_scale = fk.silu_mul_quant_groups(flat.contiguous())
+             return w3.w3_linear(x_q, self.w3, x_scale).reshape(*x.shape[:-1], self.out_features)
++        if self.mxfp8_scale is not None and not self._uses_w3(rows):
++            from hibana.kernels.mxfp8_gemv_cuda import mxfp8_linear
++            return mxfp8_linear(x, self.weight, self.mxfp8_scale, act)
+         if self.scale is None or self._uses_w3(rows):
+             if act == fk.ACT_SILU:
+                 flat = torch.nn.functional.silu(flat)
+diff --git a/hibana/model/flashnext/model.py b/hibana/model/flashnext/model.py
+index 28dc0e9..52506e1 100644
+--- a/hibana/model/flashnext/model.py
++++ b/hibana/model/flashnext/model.py
+@@ -25,7 +25,7 @@ from hibana.model.flashnext.attention import FlashNextAttention
+ from hibana.model.flashnext.gdn import FlashNextGdn
+ from hibana.model.flashnext.hyper import HyperConnection
+ from hibana.model.flashnext.linear import TrunkLinear
+-from hibana.model.flashnext.moe import MoeLayer, nvfp4_expert_names
++from hibana.model.flashnext.moe import MoeLayer, is_csf_experts, nvfp4_expert_names, read_nvfp4_csf_experts_cpu
+ from hibana.model.flashnext.ple import PleLayer
+ from hibana.model.gdn_plan import prepare_gdn_prefill
+ from hibana.model.rope import PartialRotary
+@@ -41,7 +41,7 @@ EXPERTS_AHEAD = 2
+ 
+ class DecoderLayer:
+     def __init__(self, w, snap: Path, index: int, kind: str, device: torch.device, rope, ragged, target: Target, precision: str,
+-                 experts3=None):
++                 experts3=None, prefetched_csf=None):
+         p = f"{PREFIX}.layers.{index}"
+         self.index, self.kind = index, kind
+         hc, hidden, eps = target.hc_count, target.hidden_size, target.rms_norm_eps
+@@ -52,7 +52,7 @@ class DecoderLayer:
+             self.mixer = FlashNextAttention(w, f"{p}.self_attn", index, device, rope, ragged, target, precision)
+         else:
+             self.mixer = FlashNextGdn(w, f"{p}.linear_attn", index, device, target, precision)
+-        self.moe = MoeLayer(w, f"{p}.mlp", device, target, TrunkLinear, precision, w3=experts3)
++        self.moe = MoeLayer(w, f"{p}.mlp", device, target, TrunkLinear, precision, w3=experts3, prefetched_csf=prefetched_csf)
+ 
+     @property
+     def bytes(self) -> int:
+@@ -117,6 +117,15 @@ class FlashNext:
+         self.eos = int(cfg["text_config"]["eos_token_id"])
+         started = time.perf_counter()
+         w = SnapshotWeights(snap)
++        csf_model = (not expert_layers) and bool(types) and is_csf_experts(w, f"{PREFIX}.layers.0.mlp")
++        prefetch_pool = None
++        csf_future = None
++        if csf_model:
++            from concurrent.futures import ThreadPoolExecutor
++            from hibana.weights.fast_io import get_fast_reader
++            get_fast_reader(w)  # parse all shard headers ONCE; also accelerates w.get() across trunk/embed/lm_head/vision
++            prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="csf-prefetch")
++            csf_future = prefetch_pool.submit(read_nvfp4_csf_experts_cpu, w, f"{PREFIX}.layers.0.mlp", target.num_experts)
+         self.embed = w.get(f"{PREFIX}.embed_tokens.weight").to(self.device)
+         self.rope = PartialRotary(target.head_dim, target.rotary_dim, target.rope_theta, target.max_position_embeddings, self.device)
+         self.ragged = ops.RaggedAttention(self.device, target.num_attention_heads, target.num_kv_heads, target.head_dim)
+@@ -127,7 +136,7 @@ class FlashNext:
+             if i < len(types):
+                 if expert_layers:
+                     calibrated.ahead(calibrated.expert_names(i))
+-                else:
++                elif not csf_model:
+                     w.ahead(nvfp4_expert_names(f"{PREFIX}.layers.{i}.mlp", target.num_experts))
+ 
+         try:
+@@ -137,13 +146,27 @@ class FlashNext:
+                 ahead(i + EXPERTS_AHEAD)
+                 experts3 = (calibrated.load_experts(i, target.num_experts, self.full_target.moe_intermediate_size, target.hidden_size, self.device)
+                             if expert_layers else None)
+-                self.layers.append(DecoderLayer(w, snap, i, kind, self.device, self.rope, self.ragged, target, self.precision, experts3))
+-                w.close()  # the PLE keeps its own maps
++                prefetched_csf = None
++                if csf_model:
++                    prefetched_csf = csf_future.result()
++                    if i + 1 < len(types):
++                        csf_future = prefetch_pool.submit(
++                            read_nvfp4_csf_experts_cpu, w, f"{PREFIX}.layers.{i + 1}.mlp", target.num_experts
++                        )
++                    else:
++                        csf_future = None
++                self.layers.append(DecoderLayer(w, snap, i, kind, self.device, self.rope, self.ragged, target, self.precision, experts3, prefetched_csf=prefetched_csf))
++                del prefetched_csf
++                w.close(keep_fast=csf_model)  # keep pre-opened FastSafetensorsReader FDs/headers across all 48 layers
+                 if log and (i + 1) % 8 == 0:
+                     log(f"  loaded {i + 1}/{len(types)} layers ({time.perf_counter() - started:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB)")
+         except BaseException:
+             files.discard()
++            w.close(keep_fast=False)
+             raise
++        finally:
++            if prefetch_pool is not None:
++                prefetch_pool.shutdown(wait=True)
+         if log and expert_layers:
+             log(f"  experts: 3-bit from {current().w3_checkpoint} ({sum(layer.moe.expert_bytes for layer in self.layers) / 2**30:.1f} GiB)")
+         self.mixer = HyperConnection.load(w, f"{PREFIX}.hyper_connection_mixer", target.hc_count, target.hidden_size, target.rms_norm_eps, self.device,
+@@ -183,7 +206,7 @@ class FlashNext:
+         The routed experts are not linears (the fused MoE kernel reads them)."""
+         for layer in self.layers:
+             p = f"layers.{layer.index}"
+-            for name in ("qkv", "o", "in_qkv", "in_z", "out"):
++            for name in ("qkv", "o", "in_qkv", "in_z", "in_qkvz", "out"):
+                 lin = getattr(layer.mixer, name, None)
+                 if lin is not None:
+                     yield f"{p}.mixer.{name}", lin
+diff --git a/hibana/model/flashnext/moe.py b/hibana/model/flashnext/moe.py
+index e24b551..c47771b 100644
+--- a/hibana/model/flashnext/moe.py
++++ b/hibana/model/flashnext/moe.py
+@@ -39,13 +39,131 @@ def swizzle_block_scales_batched(scales: torch.Tensor) -> torch.Tensor:
+     return padded.reshape(e, m_pad, k_pad).view(torch.int32)
+ 
+ 
+-def nvfp4_expert_names(prefix: str, experts: int) -> list[str]:
++def is_csf_experts(w, prefix: str) -> bool:
++    return f"{prefix}.experts.0.down_proj.weight_scale.nvfp4_csf_fixed" in w
++
++
++def nvfp4_expert_names(prefix: str, experts: int, csf: bool = False) -> list[str]:
+     """Every tensor `load_nvfp4_experts` reads for the layer at `prefix`."""
+-    kinds = ("weight", "weight_scale", "weight_scale_2", "input_scale")
++    if csf:
++        kinds = ("weight", "weight_scale.nvfp4_csf_fixed", "weight_scale.nvfp4_csf_exceptions", "weight_scale_2", "input_scale")
++    else:
++        kinds = ("weight", "weight_scale", "weight_scale_2", "input_scale")
+     return [f"{prefix}.experts.{e}.{proj}.{kind}" for e in range(experts) for proj in ("gate_proj", "up_proj", "down_proj")
+             for kind in kinds]
+ 
+ 
++def read_nvfp4_csf_experts_cpu(w, prefix: str, experts: int) -> dict:
++    """Read one layer's NVFP4-CSF experts into CPU buffers via 16-thread GIL-free pread()."""
++    from hibana.weights.fast_io import get_fast_reader
++    from hibana.distributed import get_tp_info
++    if get_tp_info().size != 1:
++        raise NotImplementedError("NVFP4-CSF runtime scale compression currently supports TP=1 (single Spark)")
++
++    fio = get_fast_reader(w)
++    p0 = f"{prefix}.experts.0"
++    _, _, _, u_shape, _ = fio.meta(f"{p0}.up_proj.weight")
++    _, _, _, d_shape, _ = fio.meta(f"{p0}.down_proj.weight")
++    _, _, _, fu_shape, _ = fio.meta(f"{p0}.up_proj.weight_scale.nvfp4_csf_fixed")
++    _, _, _, fd_shape, _ = fio.meta(f"{p0}.down_proj.weight_scale.nvfp4_csf_fixed")
++    inter, h_half = u_shape
++    hidden, i_half = d_shape
++    fu_r, fu_c = fu_shape
++    fd_r, fd_c = fd_shape
++    r13, c13 = 2 * inter, (h_half * 2) // 16
++    r2, c2 = hidden, (i_half * 2) // 16
++    gu_exc_shift = inter * c13
++
++    w13_cpu = torch.empty((experts, 2 * inter, h_half), dtype=torch.uint8)
++    w2_cpu = torch.empty((experts, hidden, i_half), dtype=torch.uint8)
++    f13_cpu = torch.empty((experts, 2 * fu_r, fu_c), dtype=torch.uint8)
++    f2_cpu = torch.empty((experts, fd_r, fd_c), dtype=torch.uint8)
++    g2_13 = torch.empty((experts,), dtype=torch.float32)
++    g2_2 = torch.empty((experts,), dtype=torch.float32)
++    in13 = torch.empty((experts,), dtype=torch.float32)
++    in2 = torch.empty((experts,), dtype=torch.float32)
++    e13_list: list[torch.Tensor] = [None] * experts  # type: ignore[list-item]
++    e2_list: list[torch.Tensor] = [None] * experts   # type: ignore[list-item]
++
++    w13_base, w13_es, w13_half = w13_cpu.data_ptr(), w13_cpu.stride(0), inter * h_half
++    w2_base, w2_es = w2_cpu.data_ptr(), w2_cpu.stride(0)
++    f13_base, f13_es, f13_half = f13_cpu.data_ptr(), f13_cpu.stride(0), fu_r * fu_c
++    f2_base, f2_es = f2_cpu.data_ptr(), f2_cpu.stride(0)
++
++    def _load_chunk(e_range):
++        for e in e_range:
++            p = f"{prefix}.experts.{e}"
++            # FlashInfer cutlass_fused_moe expects [up; gate] order in w13 and s13.
++            fio.read_tensor_into(f"{p}.up_proj.weight", w13_base + e * w13_es, w13_half)
++            fio.read_tensor_into(f"{p}.gate_proj.weight", w13_base + e * w13_es + w13_half, w13_half)
++            fio.read_tensor_into(f"{p}.down_proj.weight", w2_base + e * w2_es, w2_es)
++            fio.read_tensor_into(f"{p}.up_proj.weight_scale.nvfp4_csf_fixed", f13_base + e * f13_es, f13_half)
++            fio.read_tensor_into(f"{p}.gate_proj.weight_scale.nvfp4_csf_fixed", f13_base + e * f13_es + f13_half, f13_half)
++            fio.read_tensor_into(f"{p}.down_proj.weight_scale.nvfp4_csf_fixed", f2_base + e * f2_es, f2_es)
++
++            bu = fio.read_bytes(f"{p}.up_proj.weight_scale.nvfp4_csf_exceptions")
++            bg = fio.read_bytes(f"{p}.gate_proj.weight_scale.nvfp4_csf_exceptions")
++            eu = torch.frombuffer(bytearray(bu), dtype=torch.uint32) if bu else torch.empty((0,), dtype=torch.uint32)
++            eg = torch.frombuffer(bytearray(bg), dtype=torch.uint32) if bg else torch.empty((0,), dtype=torch.uint32)
++            if eg.numel() > 0:
++                wg = eg.to(torch.int64) & 0xFFFFFFFF
++                eg = ((wg & 0xFF000000) | ((wg & 0xFFFFFF) + gu_exc_shift)).to(torch.uint32)
++            e13_list[e] = torch.cat([eu, eg], dim=0) if (eu.numel() and eg.numel()) else (eu if eu.numel() else eg)
++            bd = fio.read_bytes(f"{p}.down_proj.weight_scale.nvfp4_csf_exceptions")
++            e2_list[e] = torch.frombuffer(bytearray(bd), dtype=torch.uint32) if bd else torch.empty((0,), dtype=torch.uint32)
++
++            ug2 = fio.read_scalar_f32(f"{p}.up_proj.weight_scale_2")
++            gg2 = fio.read_scalar_f32(f"{p}.gate_proj.weight_scale_2")
++            if ug2 != gg2:
++                raise ValueError(f"expert {e}: gate and up global scales differ")
++            g2_13[e] = ug2
++            g2_2[e] = fio.read_scalar_f32(f"{p}.down_proj.weight_scale_2")
++            in13[e] = max(fio.read_scalar_f32(f"{p}.up_proj.input_scale"), fio.read_scalar_f32(f"{p}.gate_proj.input_scale"))
++            in2[e] = fio.read_scalar_f32(f"{p}.down_proj.input_scale")
++
++    fio.map_chunks(_load_chunk, experts)
++    return {
++        "w13_cpu": w13_cpu, "w2_cpu": w2_cpu, "f13_cpu": f13_cpu, "f2_cpu": f2_cpu,
++        "g2_13": g2_13, "g2_2": g2_2, "in13": in13, "in2": in2,
++        "e13_list": e13_list, "e2_list": e2_list, "r13": r13, "c13": c13, "r2": r2, "c2": c2,
++    }
++
++
++def upload_nvfp4_csf_experts(cpu_data: dict, device) -> dict:
++    """Pack CSF exceptions and bulk-upload one layer's CPU buffers to GPU."""
++    from hibana.kernels.csf_decode import CsfExpertScales, pack_csf_exceptions
++    r13, c13, r2, c2 = cpu_data["r13"], cpu_data["c13"], cpu_data["r2"], cpu_data["c2"]
++    exc_13, off_13 = pack_csf_exceptions(cpu_data["e13_list"], r13, c13, device)
++    exc_2, off_2 = pack_csf_exceptions(cpu_data["e2_list"], r2, c2, device)
++    csf = CsfExpertScales(
++        fixed_13=cpu_data["f13_cpu"].to(device).contiguous(),
++        exc_13=exc_13,
++        slab_off_13=off_13,
++        r13=r13,
++        c13=c13,
++        fixed_2=cpu_data["f2_cpu"].to(device).contiguous(),
++        exc_2=exc_2,
++        slab_off_2=off_2,
++        r2=r2,
++        c2=c2,
++    )
++    return {
++        "w13": cpu_data["w13_cpu"].to(device).contiguous(),
++        "w2": cpu_data["w2_cpu"].to(device).contiguous(),
++        "csf": csf,
++        "scale2_13": cpu_data["g2_13"].to(device).contiguous(),
++        "scale2_2": cpu_data["g2_2"].to(device).contiguous(),
++        "in13": cpu_data["in13"].to(device).contiguous(),
++        "in2": cpu_data["in2"].to(device).contiguous(),
++    }
++
++
++def load_nvfp4_csf_experts(w, prefix: str, experts: int, device, rows=None, cols=None, prefetched=None) -> dict:
++    """Load one layer's NVFP4-CSF experts via 16-thread direct pread() + bulk H2D transfers."""
++    cpu_data = prefetched if prefetched is not None else read_nvfp4_csf_experts_cpu(w, prefix, experts)
++    return upload_nvfp4_csf_experts(cpu_data, device)
++
++
+ def load_nvfp4_experts(w, prefix: str, experts: int, device, rows=None, cols=None) -> dict[str, torch.Tensor]:
+     """A layer's NVFP4 experts as stored: w13 [E, 2I, H/2] = [up rows; gate rows] and w2 [E, H, I/2] uint8 (low nibble
+     first), their float8_e4m3fn block scales s13 / s2 (unswizzled), the per-expert global scales scale2_13 / scale2_2
+@@ -76,7 +194,7 @@ def load_nvfp4_experts(w, prefix: str, experts: int, device, rows=None, cols=Non
+ 
+ 
+ class MoeLayer:
+-    def __init__(self, w, prefix: str, device: torch.device, target, linear_cls, precision: str, w3=None):
++    def __init__(self, w, prefix: str, device: torch.device, target, linear_cls, precision: str, w3=None, prefetched_csf=None):
+         """`w3`: this layer's 3-bit experts (kernels/w3_moe.W3Experts, from the W3 checkpoint); the NVFP4 experts are
+         then not read at all."""
+         self.device = device
+@@ -106,10 +224,28 @@ class MoeLayer:
+             if w3.base + w3.experts > self.experts:
+                 raise ValueError(f"3-bit experts {w3.base}..{w3.base + w3.experts - 1}: the model has {self.experts}")
+             return
+-        nv = load_nvfp4_experts(w, prefix, self.experts, device, ColumnParallel((self.inter,)).rows, ROW_PARALLEL.cols)
+-        self.w13, self.w2 = nv["w13"], nv["w2"]  # [E, 2I, K/2], [E, K, I/2] uint8
+-        self.s13 = swizzle_block_scales_batched(nv["s13"])
+-        self.s2 = swizzle_block_scales_batched(nv["s2"])
++        self.csf = None
++        if is_csf_experts(w, prefix):
++            from hibana.kernels.csf_decode import decode_csf_scales, shared_scale_scratch
++            nv = load_nvfp4_csf_experts(w, prefix, self.experts, device, ColumnParallel((self.inter,)).rows, ROW_PARALLEL.cols, prefetched=prefetched_csf)
++            self.w13, self.w2 = nv["w13"], nv["w2"]
++            csf = nv["csf"]
++            if os.environ.get("HIBANA_CSF_RUNTIME_DECODE", "1") != "0":
++                self.csf = csf
++                self.s13, self.s2, self._csf_uid, self._csf_ucnt = shared_scale_scratch(
++                    device, self.experts, csf.r13, csf.c13, csf.r2, csf.c2
++                )
++            else:
++                self.s13 = torch.empty((self.experts, csf.r13, csf.c13 // 4), dtype=torch.int32, device=device)
++                self.s2 = torch.empty((self.experts, csf.r2, csf.c2 // 4), dtype=torch.int32, device=device)
++                decode_csf_scales(csf, self.s13, self.s2, None, None, ids=None)
++                del csf
++                nv.pop("csf", None)
++        else:
++            nv = load_nvfp4_experts(w, prefix, self.experts, device, ColumnParallel((self.inter,)).rows, ROW_PARALLEL.cols)
++            self.w13, self.w2 = nv["w13"], nv["w2"]  # [E, 2I, K/2], [E, K, I/2] uint8
++            self.s13 = swizzle_block_scales_batched(nv["s13"])
++            self.s2 = swizzle_block_scales_batched(nv["s2"])
+         w13_in, w2_in = nv["in13"].max(), nv["in2"].max()
+         self.a13 = 1.0 / w13_in
+         self.a2 = 1.0 / w2_in
+@@ -123,6 +259,8 @@ class MoeLayer:
+         """Resident bytes of all routed experts (weights and their scales)."""
+         if self.w3 is not None:
+             return self.w3.bytes
++        if self.csf is not None:
++            return self.w13.numel() + self.w2.numel() + self.csf.bytes
+         return self.w13.numel() + self.w2.numel() + self.s13.numel() * 4 + self.s2.numel() * 4
+ 
+     @property
+@@ -172,6 +310,9 @@ class MoeLayer:
+         if self.w3 is not None:
+             from hibana.kernels.w3_moe import w3_moe
+             return w3_moe(self.w3, x, ids, weights)
++        if self.csf is not None:
++            from hibana.kernels.csf_decode import decode_csf_scales
++            decode_csf_scales(self.csf, self.s13, self.s2, self._csf_uid, self._csf_ucnt, ids=ids if ids.numel() <= 256 else None)
+         from flashinfer.fused_moe import cutlass_fused_moe
+         m = x.shape[0]
+         routed = cutlass_fused_moe(
+@@ -207,7 +348,17 @@ class MoeLayer:
+                 shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
+                                      self.w3.base, self.w3.experts)
+-        ids, weights = self.route(x, ctx)
+-        routed = self.routed(x, ids, weights)
+-        shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)  # SiLU-mul inside the down projection's quantization
++        if x.is_cuda and x.shape[0] <= 64 and os.environ.get("HIBANA_MOE_OVERLAP", "1") != "0":
++            main = torch.cuda.current_stream(x.device)
++            side = _get_shared_stream(x.device)
++            side.wait_stream(main)
++            with torch.cuda.stream(side):
++                shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
++            ids, weights = self.route(x, ctx)
++            routed = self.routed(x, ids, weights)
++            main.wait_stream(side)
++        else:
++            ids, weights = self.route(x, ctx)
++            routed = self.routed(x, ids, weights)
++            shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+         return moe_combine(routed, shared, x, self.shared_gate_vec)
+diff --git a/hibana/model/flashnext/mtp.py b/hibana/model/flashnext/mtp.py
+index a8bf93d..d992b95 100644
+--- a/hibana/model/flashnext/mtp.py
++++ b/hibana/model/flashnext/mtp.py
+@@ -132,9 +132,14 @@ class FlashNextMtpHead(MtpLayer):
+         self.router = w.get(f"{p}.mlp.gate.weight").to(device).contiguous()
+         self.experts, self.topk, self.inter = t.num_experts, t.experts_per_token, t.moe_intermediate_size
+         self.w3_experts = None
++        self.nvfp4_experts = None
+         if os.environ.get("HIBANA_MTP_W3_EXPERTS", "0") == "1":
+             self.w3_experts = self._load_or_pack_w3_experts(w, p, device, t)
+             self.gate_up = self.gate_up_scale = self.down = self.down_scale = None
++        elif (f"{p}.mlp.experts.0.down_proj.weight_scale_2" in w._map
++              and f"{p}.mlp.experts.0.down_proj.weight_scale" in w._map):
++            self.nvfp4_experts = self._nvfp4_experts(w, f"{p}.mlp.experts", self.experts, device)
++            self.gate_up = self.gate_up_scale = self.down = self.down_scale = None
+         else:
+             # Routed experts, fused [E, 2I, H] (gate rows then up rows) and [E, H, I]: stored FP8 with one
+             # scale per expert matrix, upcast per token for the ten gathered experts (5.2 GB BF16 would not
+@@ -206,6 +211,53 @@ class FlashNextMtpHead(MtpLayer):
+             pass
+         return exps
+ 
++    @staticmethod
++    def _nvfp4_experts(w, base: str, experts: int, device) -> tuple[torch.Tensor, ...]:
++        """Load ModelOpt W4A16_NVFP4 MTP routed experts via parallel direct pread() (saves ~1.03 GiB vs FP8)."""
++        from hibana.weights.fast_io import get_fast_reader
++        fio = get_fast_reader(w)
++        _, _, _, g0_shape, _ = fio.meta(f"{base}.0.gate_proj.weight")
++        _, _, _, gs0_shape, _ = fio.meta(f"{base}.0.gate_proj.weight_scale")
++        _, _, _, d0_shape, _ = fio.meta(f"{base}.0.down_proj.weight")
++        _, _, _, ds0_shape, _ = fio.meta(f"{base}.0.down_proj.weight_scale")
++        inter, h_half = g0_shape
++        hidden, i_half = d0_shape
++        gs_c, ds_c = gs0_shape[1], ds0_shape[1]
++        w13 = torch.empty((experts, 2 * inter, h_half), dtype=torch.uint8)
++        s13 = torch.empty((experts, 2 * inter, gs_c), dtype=torch.float8_e4m3fn)
++        g13 = torch.empty((experts,), dtype=torch.float32)
++        w2 = torch.empty((experts, hidden, i_half), dtype=torch.uint8)
++        s2 = torch.empty((experts, hidden, ds_c), dtype=torch.float8_e4m3fn)
++        g2 = torch.empty((experts,), dtype=torch.float32)
++
++        w13_b, w13_es, w13_h = w13.data_ptr(), w13.stride(0), inter * h_half
++        s13_b, s13_es, s13_h = s13.data_ptr(), s13.stride(0), inter * gs_c
++        w2_b, w2_es = w2.data_ptr(), w2.stride(0)
++        s2_b, s2_es = s2.data_ptr(), s2.stride(0)
++
++        def _chunk(e_range):
++            for e in e_range:
++                p = f"{base}.{e}"
++                # [gate; up] order matches ACT_SILU_MUL in nvfp4_w4a16_moe.cu
++                fio.read_tensor_into(f"{p}.gate_proj.weight", w13_b + e * w13_es, w13_h)
++                fio.read_tensor_into(f"{p}.up_proj.weight", w13_b + e * w13_es + w13_h, w13_h)
++                fio.read_tensor_into(f"{p}.gate_proj.weight_scale", s13_b + e * s13_es, s13_h)
++                fio.read_tensor_into(f"{p}.up_proj.weight_scale", s13_b + e * s13_es + s13_h, s13_h)
++                gg = fio.read_scalar_f32(f"{p}.gate_proj.weight_scale_2")
++                ug = fio.read_scalar_f32(f"{p}.up_proj.weight_scale_2")
++                if gg != ug:
++                    raise ValueError(f"MTP expert {e}: gate and up weight_scale_2 differ")
++                g13[e] = gg
++                fio.read_tensor_into(f"{p}.down_proj.weight", w2_b + e * w2_es, w2_es)
++                fio.read_tensor_into(f"{p}.down_proj.weight_scale", s2_b + e * s2_es, s2_es)
++                g2[e] = fio.read_scalar_f32(f"{p}.down_proj.weight_scale_2")
++
++        fio.map_chunks(_chunk, experts)
++        return (
++            w13.to(device).contiguous(), s13.to(device).contiguous(), g13.to(device).contiguous(),
++            w2.to(device).contiguous(), s2.to(device).contiguous(), g2.to(device).contiguous(),
++        )
++
+     @staticmethod
+     def _fp8_experts(w, name: str, device) -> tuple[torch.Tensor, torch.Tensor]:
+         from safetensors import safe_open
+@@ -224,7 +276,12 @@ class FlashNextMtpHead(MtpLayer):
+ 
+     @property
+     def bytes(self) -> int:
+-        exp_bytes = self.w3_experts.bytes if self.w3_experts is not None else (self.gate_up.numel() + self.down.numel())
++        if self.w3_experts is not None:
++            exp_bytes = self.w3_experts.bytes
++        elif self.nvfp4_experts is not None:
++            exp_bytes = sum(t.numel() * t.element_size() for t in self.nvfp4_experts)
++        else:
++            exp_bytes = self.gate_up.numel() + self.down.numel()
+         weights = (self.fc_e.bytes + self.fc_h.bytes + self.attn.bytes + self.attn_hc.bytes + self.mlp_hc.bytes + self.mixer.bytes
+                    + self.router.numel() * 2 + exp_bytes + self.shared_gate_up.bytes + self.shared_down.bytes)
+         return weights + self.kv.bytes + self.draft_head.bytes
+@@ -244,6 +301,12 @@ class FlashNextMtpHead(MtpLayer):
+             routed = w3_moe.w3_moe(self.w3_experts, x, ids, weights)
+             return fk.moe_combine(routed, shared, x, self.shared_gate.reshape(-1))
+         flat = ids.reshape(-1)
++        if self.nvfp4_experts is not None:
++            from hibana.kernels.nvfp4_w4a16_moe import nvfp4_w4a16_expert_gemv
++            w13, s13, g13, w2, s2, g2 = self.nvfp4_experts
++            gu = nvfp4_w4a16_expert_gemv(w13, s13, g13, x, flat, x_div=self.topk, act=0)
++            y = nvfp4_w4a16_expert_gemv(w2, s2, g2, gu, flat, x_div=1, act=fk.ACT_SILU_MUL)
++            return fk.moe_combine_routed(y, weights, shared, x, self.shared_gate.reshape(-1))
+         # routed row r reads input row r // topk; the down projection applies silu_mul to its [gate | up] rows itself
+         gu = fk.expert_gemv_fused(self.gate_up, self.gate_up_scale, x, flat, x_div=self.topk)  # [M*topk, 2I]
+         y = fk.expert_gemv_fused(self.down, self.down_scale, gu, flat, act=fk.ACT_SILU_MUL)  # [M*topk, H]
+diff --git a/hibana/model/flashnext/ple.py b/hibana/model/flashnext/ple.py
+index 0356313..f0042e6 100644
+--- a/hibana/model/flashnext/ple.py
++++ b/hibana/model/flashnext/ple.py
+@@ -52,10 +52,16 @@ class PleTable:
+ 
+     def __init__(self, snap: Path, weight_map: dict[str, str], name: str, shards: int):
+         self.maps: list[np.memmap] = []
++        self.scale_maps: list[np.memmap] = []
+         self.fds: list[int] = []
+-        self.offsets: list[int] = []  # byte offset of each shard's first row within its file
+-        self.hits = self.misses = 0  # rows read from the page cache / blocking
+-        self._prefetcher = None  # one background thread for `prefetch`, started on first use
++        self.offsets: list[int] = []        # byte offset of each shard's weight first row
++        self.scale_offsets: list[int] = []  # byte offset of each shard's weight_scale first row (NVFP4 only)
++        self.hits = self.misses = 0
++        self._prefetcher = None
++        self.is_nvfp4 = f"{name}.shard_0.weight_scale" in weight_map
++        self.weight_bytes = 80 if self.is_nvfp4 else ROW_BYTES
++        self.scale_bytes = 10 if self.is_nvfp4 else 0
++        self.row_bytes = self.weight_bytes + self.scale_bytes
+         starts = []
+         rows = 0
+         opened: dict[str, tuple[int, dict]] = {}
+@@ -69,13 +75,31 @@ class PleTable:
+                 opened[file] = (8 + n, header)
+             base, header = opened[file]
+             meta = header[tensor]
+-            if meta["dtype"] != "F8_E4M3" or meta["shape"][1] != ROW_BYTES:
+-                raise ValueError(f"unexpected PLE shard layout for {tensor}: {meta}")
+-            begin, end = meta["data_offsets"]
+             count = meta["shape"][0]
+-            if end - begin != count * ROW_BYTES:
+-                raise ValueError(f"PLE shard {tensor} byte extent mismatch")
+-            self.maps.append(np.memmap(snap / file, dtype=np.uint8, mode="r", offset=base + begin, shape=(count, ROW_BYTES)))
++            begin, end = meta["data_offsets"]
++            if self.is_nvfp4:
++                if meta["dtype"] != "U8" or meta["shape"][1] != self.weight_bytes:
++                    raise ValueError(f"unexpected NVFP4 PLE shard layout for {tensor}: {meta}")
++                if end - begin != count * self.weight_bytes:
++                    raise ValueError(f"PLE shard {tensor} byte extent mismatch")
++                sc_tensor = f"{name}.shard_{i}.weight_scale"
++                if weight_map[sc_tensor] != file:
++                    raise ValueError(f"NVFP4 PLE shard {i} weight and weight_scale must live in the same file")
++                sc_meta = header[sc_tensor]
++                if sc_meta["dtype"] != "F8_E4M3" or sc_meta["shape"] != [count, self.scale_bytes]:
++                    raise ValueError(f"unexpected NVFP4 PLE scale layout for {sc_tensor}: {sc_meta}")
++                sc_begin, sc_end = sc_meta["data_offsets"]
++                if sc_end - sc_begin != count * self.scale_bytes:
++                    raise ValueError(f"PLE scale shard {sc_tensor} byte extent mismatch")
++                self.maps.append(np.memmap(snap / file, dtype=np.uint8, mode="r", offset=base + begin, shape=(count, self.weight_bytes)))
++                self.scale_maps.append(np.memmap(snap / file, dtype=np.uint8, mode="r", offset=base + sc_begin, shape=(count, self.scale_bytes)))
++                self.scale_offsets.append(base + sc_begin)
++            else:
++                if meta["dtype"] != "F8_E4M3" or meta["shape"][1] != ROW_BYTES:
++                    raise ValueError(f"unexpected PLE shard layout for {tensor}: {meta}")
++                if end - begin != count * ROW_BYTES:
++                    raise ValueError(f"PLE shard {tensor} byte extent mismatch")
++                self.maps.append(np.memmap(snap / file, dtype=np.uint8, mode="r", offset=base + begin, shape=(count, ROW_BYTES)))
+             self.fds.append(os.open(snap / file, os.O_RDONLY))
+             self.offsets.append(base + begin)
+             starts.append(rows)
+@@ -83,34 +107,42 @@ class PleTable:
+         self.starts = np.asarray(starts, dtype=np.int64)
+         self.rows = rows
+         for m in self.maps:
+-            m._mmap.madvise(mmap.MADV_RANDOM)  # a fault reads its own page, not a readahead window of neighbours
++            m._mmap.madvise(mmap.MADV_RANDOM)
++        for m in self.scale_maps:
++            m._mmap.madvise(mmap.MADV_RANDOM)
+         self._fds_t = torch.tensor(self.fds, dtype=torch.int32)
+         self._offsets_t = torch.tensor(self.offsets, dtype=torch.int64)
++        self._scale_offsets_t = torch.tensor(self.scale_offsets, dtype=torch.int64) if self.is_nvfp4 else None
+ 
+     def gather(self, rows: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
+-        """rows: int64 array of any shape -> uint8 [..., ROW_BYTES] (into `out` when given, contiguous), read by the
+-        native pool without the GIL (kernels/csrc/ple_gather.cpp): `preadv2(RWF_NOWAIT)` copies the rows the page cache
+-        holds, then the others are read blocking, one per pool thread, so their NVMe latencies overlap. A filesystem
+-        that refuses RWF_NOWAIT (ZFS) sends every row to the blocking pass."""
++        """rows: int64 array of any shape -> uint8 [..., self.row_bytes] (into `out` when given, contiguous)."""
+         flat = rows.reshape(-1)
+         n = flat.shape[0]
+-        out = np.empty((n, ROW_BYTES), dtype=np.uint8) if out is None else out.reshape(n, ROW_BYTES)
++        rb = self.row_bytes
++        out = np.empty((n, rb), dtype=np.uint8) if out is None else out.reshape(n, rb)
+         if n:
+             shard = np.searchsorted(self.starts, flat, side="right") - 1
+             local = flat - self.starts[shard]
+-            hits, misses, errors = _native().gather(self._fds_t, self._offsets_t, torch.from_numpy(shard.astype(np.int64)),
+-                                                    torch.from_numpy(local.astype(np.int64)), torch.from_numpy(out), self.THREADS)
++            if self.is_nvfp4:
++                hits, misses, errors = _native().gather_pair(
++                    self._fds_t, self._offsets_t, self._scale_offsets_t,
++                    torch.from_numpy(shard.astype(np.int64)), torch.from_numpy(local.astype(np.int64)),
++                    torch.from_numpy(out), self.weight_bytes, self.scale_bytes, self.THREADS,
++                )
++            else:
++                hits, misses, errors = _native().gather(
++                    self._fds_t, self._offsets_t,
++                    torch.from_numpy(shard.astype(np.int64)), torch.from_numpy(local.astype(np.int64)),
++                    torch.from_numpy(out), self.THREADS,
++                )
+             if errors:
+                 raise OSError(f"PLE gather: {errors} of {n} rows could not be read")
+             self.hits += hits
+             self.misses += misses
+-        return out.reshape(*rows.shape, ROW_BYTES)
++        return out.reshape(*rows.shape, rb)
+ 
+     def prefetch(self, rows: np.ndarray) -> None:
+-        """Start reading `rows` into the page cache without waiting: `POSIX_FADV_WILLNEED` on each distinct page
+-        they touch, from a background thread. The kernel queues the reads and returns, so a later gather of the
+-        same rows finds them cached instead of waiting on the NVMe."""
+-        rows = np.array(rows, dtype=np.int64).reshape(-1)  # a copy: the caller's array may change
++        rows = np.array(rows, dtype=np.int64).reshape(-1)
+         if rows.size == 0:
+             return
+         if self._prefetcher is None:
+@@ -119,55 +151,91 @@ class PleTable:
+         self._prefetcher.submit(self._advise, rows)
+ 
+     def _advise(self, rows: np.ndarray) -> None:
+-        """The distinct pages of `rows` (both pages of a row across a page boundary), each advised once."""
+         flat = np.unique(rows)
+         shard = np.searchsorted(self.starts, flat, side="right") - 1
+-        first = np.asarray(self.offsets, dtype=np.int64)[shard] + (flat - self.starts[shard]) * ROW_BYTES
+-        pages = np.concatenate([first & -_PAGE, (first + ROW_BYTES - 1) & -_PAGE])
+-        keys = np.unique(np.stack([np.concatenate([shard, shard]), pages], 1), axis=0)
++        loc = flat - self.starts[shard]
++        first = np.asarray(self.offsets, dtype=np.int64)[shard] + loc * self.weight_bytes
++        shards_all = [shard, shard]
++        pages_all = [first & -_PAGE, (first + self.weight_bytes - 1) & -_PAGE]
++        if self.is_nvfp4:
++            first_s = np.asarray(self.scale_offsets, dtype=np.int64)[shard] + loc * self.scale_bytes
++            shards_all.extend([shard, shard])
++            pages_all.extend([first_s & -_PAGE, (first_s + self.scale_bytes - 1) & -_PAGE])
++        keys = np.unique(np.stack([np.concatenate(shards_all), np.concatenate(pages_all)], 1), axis=0)
+         fds, advise, page, need = self.fds, os.posix_fadvise, _PAGE, os.POSIX_FADV_WILLNEED
+         for s, offset in keys.tolist():
+             advise(fds[s], offset, page, need)
+ 
+     def copy_rows(self, first: int, out: torch.Tensor, chunk_bytes: int = 256 << 20) -> None:
+-        """Rows first .. first + len(out) into `out` (uint8 [n, ROW_BYTES], any device), shard by shard: large sequential
+-        reads into a pinned buffer (the maps are MADV_RANDOM, which would fault one page at a time), and each range's
+-        pages leave the page cache once copied."""
+         n = out.shape[0]
+-        step = max(1, chunk_bytes // ROW_BYTES)
+-        stage = torch.empty((step, ROW_BYTES), dtype=torch.uint8, pin_memory=out.is_cuda)
+-        flat = memoryview(stage.numpy().reshape(-1))
++        rb = self.row_bytes
++        step = max(1, chunk_bytes // rb)
++        stage = torch.empty((step, rb), dtype=torch.uint8, pin_memory=out.is_cuda)
+         done = 0
+         for s in range(len(self.maps)):
+             lo, count = int(self.starts[s]), self.maps[s].shape[0]
+             a, b = max(first, lo), min(first + n, lo + count)
+             if a >= b:
+                 continue
+-            fd, start = self.fds[s], self.offsets[s] + (a - lo) * ROW_BYTES
+-            os.posix_fadvise(fd, start, (b - a) * ROW_BYTES, os.POSIX_FADV_SEQUENTIAL)
+-            for i in range(a, b, step):
+-                j = min(i + step, b)
+-                want, got = (j - i) * ROW_BYTES, 0
+-                while got < want:
+-                    r = os.preadv(fd, [flat[got:want]], start + (i - a) * ROW_BYTES + got)
+-                    if r <= 0:
+-                        raise OSError(f"PLE shard {s}: short read at row {i}")
+-                    got += r
+-                out[i - first:j - first].copy_(stage[:j - i])
+-                done += j - i
+-            os.posix_fadvise(fd, start, (b - a) * ROW_BYTES, os.POSIX_FADV_DONTNEED)
++            fd = self.fds[s]
++            if self.is_nvfp4:
++                wa = np.empty((step, self.weight_bytes), dtype=np.uint8)
++                wb = np.empty((step, self.scale_bytes), dtype=np.uint8)
++                start_a = self.offsets[s] + (a - lo) * self.weight_bytes
++                start_b = self.scale_offsets[s] + (a - lo) * self.scale_bytes
++                os.posix_fadvise(fd, start_a, (b - a) * self.weight_bytes, os.POSIX_FADV_SEQUENTIAL)
++                os.posix_fadvise(fd, start_b, (b - a) * self.scale_bytes, os.POSIX_FADV_SEQUENTIAL)
++                for i in range(a, b, step):
++                    j = min(i + step, b)
++                    cnt = j - i
++                    for buf, base_off, sz in ((wa[:cnt], start_a + (i - a) * self.weight_bytes, cnt * self.weight_bytes),
++                                              (wb[:cnt], start_b + (i - a) * self.scale_bytes, cnt * self.scale_bytes)):
++                        mv = memoryview(buf.reshape(-1))
++                        got = 0
++                        while got < sz:
++                            r = os.preadv(fd, [mv[got:sz]], base_off + got)
++                            if r <= 0:
++                                raise OSError(f"PLE shard {s}: short read at row {i}")
++                            got += r
++                    st_np = stage[:cnt].numpy()
++                    st_np[:, :self.weight_bytes] = wa[:cnt]
++                    st_np[:, self.weight_bytes:] = wb[:cnt]
++                    out[i - first:j - first].copy_(stage[:cnt])
++                    done += cnt
++                os.posix_fadvise(fd, start_a, (b - a) * self.weight_bytes, os.POSIX_FADV_DONTNEED)
++                os.posix_fadvise(fd, start_b, (b - a) * self.scale_bytes, os.POSIX_FADV_DONTNEED)
++            else:
++                flat = memoryview(stage.numpy().reshape(-1))
++                start = self.offsets[s] + (a - lo) * ROW_BYTES
++                os.posix_fadvise(fd, start, (b - a) * ROW_BYTES, os.POSIX_FADV_SEQUENTIAL)
++                for i in range(a, b, step):
++                    j = min(i + step, b)
++                    want, got = (j - i) * ROW_BYTES, 0
++                    while got < want:
++                        r = os.preadv(fd, [flat[got:want]], start + (i - a) * ROW_BYTES + got)
++                        if r <= 0:
++                            raise OSError(f"PLE shard {s}: short read at row {i}")
++                        got += r
++                    out[i - first:j - first].copy_(stage[:j - i])
++                    done += j - i
++                os.posix_fadvise(fd, start, (b - a) * ROW_BYTES, os.POSIX_FADV_DONTNEED)
+         if done != n:
+             raise ValueError(f"PLE rows {first}..{first + n} run past the table ({self.rows} rows)")
+ 
+     def gather_mapped(self, rows: np.ndarray) -> np.ndarray:
+-        """The memory-map gather (serial page faults); kept as the reference for tests."""
+         flat = rows.reshape(-1)
+-        out = np.empty((flat.shape[0], ROW_BYTES), dtype=np.uint8)
++        rb = self.row_bytes
++        out = np.empty((flat.shape[0], rb), dtype=np.uint8)
+         shard = np.searchsorted(self.starts, flat, side="right") - 1
+         for s in np.unique(shard):
+             sel = np.nonzero(shard == s)[0]
+-            out[sel] = self.maps[s][flat[sel] - self.starts[s]]
+-        return out.reshape(*rows.shape, ROW_BYTES)
++            loc = flat[sel] - self.starts[s]
++            if self.is_nvfp4:
++                out[sel, :self.weight_bytes] = self.maps[s][loc]
++                out[sel, self.weight_bytes:] = self.scale_maps[s][loc]
++            else:
++                out[sel] = self.maps[s][loc]
++        return out.reshape(*rows.shape, rb)
+ 
+ 
+ class ResidentRows:
+@@ -188,18 +256,18 @@ class ResidentRows:
+         self.base = int(offsets[self.h0])
+         n = int(offsets[h1 - 1] + vocab_sizes[h1 - 1]) - self.base
+         started = time.perf_counter()
+-        self.rows = torch.empty((n, ROW_BYTES), dtype=torch.uint8, device=device)
++        self.row_bytes = table.row_bytes
++        self.rows = torch.empty((n, self.row_bytes), dtype=torch.uint8, device=device)
+         table.copy_rows(self.base, self.rows)
+-        log(f"  PLE: heads {self.h0}-{h1 - 1} resident on this rank ({n * ROW_BYTES / 2**30:.1f} GiB, "
++        log(f"  PLE: heads {self.h0}-{h1 - 1} resident on this rank ({n * self.row_bytes / 2**30:.1f} GiB, "
+             f"{time.perf_counter() - started:.0f}s)")
+ 
+     def gather(self, ids: torch.Tensor) -> torch.Tensor:
+-        """ids int64 [N, heads] (table rows, host or device) -> device uint8 [N, heads, ROW_BYTES]: this rank's heads
+-        from its rows, the others' through one all-gather."""
+         from hibana.distributed import all_gather
++        rb = self.row_bytes
+         local = ids[:, self.h0:self.h0 + self.per].to(self.rows.device, non_blocking=True) - self.base
+-        part = self.rows.index_select(0, local.reshape(-1)).view(ids.shape[0], self.per * ROW_BYTES)
+-        return all_gather(part).view(ids.shape[0], self.heads, ROW_BYTES)
++        part = self.rows.index_select(0, local.reshape(-1)).view(ids.shape[0], self.per * rb)
++        return all_gather(part).view(ids.shape[0], self.heads, rb)
+ 
+ 
+ class PleLayer:
+@@ -219,8 +287,13 @@ class PleLayer:
+         self.multipliers = w.get(f"{e}.layer_multipliers").to(torch.int64)  # host
+         self.vocab_sizes = w.get(f"{e}.ngram_heads_vocab_sizes").to(torch.int64)
+         self.offsets = w.get(f"{e}.ngram_heads_offsets").to(torch.int64)
+-        self.scale = w.get(f"{e}.ngram_embedding.weight_scale").float().reshape(()).to(device)
+         self.table = PleTable(snap, w._map, f"{e}.ngram_embedding", shards=128)
++        self.is_nvfp4 = self.table.is_nvfp4
++        self.row_bytes = self.table.row_bytes
++        if self.is_nvfp4:
++            self.scale = w.get(f"{e}.ngram_embedding.weight_scale_2").float().reshape(()).to(device)
++        else:
++            self.scale = w.get(f"{e}.ngram_embedding.weight_scale").float().reshape(()).to(device)
+         self.resident = None
+         from hibana.distributed import get_tp_info
+         from hibana.engine.config import current
+@@ -234,7 +307,9 @@ class PleLayer:
+ 
+     @property
+     def bytes(self) -> int:
+-        return self.key_proj.bytes + self.value_proj.bytes + (self.norm_key.numel() * 3 + self.conv_weight.numel()) * 2
++        return (self.key_proj.bytes + self.value_proj.bytes
++                + self.norm_key.numel() * self.norm_key.element_size() * 3
++                + self.conv_weight.numel() * self.conv_weight.element_size())
+ 
+     # ---- table rows ----
+     def ngram_ids(self, ids: torch.Tensor, history: torch.Tensor | None, eos: int) -> torch.Tensor:
+@@ -301,12 +376,13 @@ class PleLayer:
+             return torch.from_numpy(self.table.gather(ids.numpy())).to(self.device, non_blocking=False)
+         # prefill: gathered into pinned memory, one fast upload (from pageable memory it took ~8 ms per 4K chunk)
+         n = ids.numel()
++        rb = self.row_bytes
+         if self._pinned is None or self._pinned.shape[0] < n:
+-            self._pinned, self._uploaded = torch.empty((n, ROW_BYTES), dtype=torch.uint8, pin_memory=True), torch.cuda.Event()
++            self._pinned, self._uploaded = torch.empty((n, rb), dtype=torch.uint8, pin_memory=True), torch.cuda.Event()
+         else:
+             self._uploaded.synchronize()  # the previous upload has read the buffer
+         self.table.gather(ids.numpy(), out=self._pinned[:n].numpy())
+-        rows = self._pinned[:n].to(self.device, non_blocking=True).view(*ids.shape, ROW_BYTES)
++        rows = self._pinned[:n].to(self.device, non_blocking=True).view(*ids.shape, rb)
+         self._uploaded.record()
+         return rows
+ 
+@@ -346,7 +422,11 @@ class PleLayer:
+         histories = None if side is None else side.ple_history
+         from hibana.kernels.flashnext_fused import grouped_gemma_rms  # Triton; imported here so host tools can use PleTable
+         rows = side.ple_rows if side is not None and side.ple_rows is not None else self.rows_for(input_ids.cpu(), seqs, histories, eos)
+-        emb = (rows.view(torch.float8_e4m3fn).to(torch.bfloat16) * self.scale).to(torch.bfloat16).reshape(t, -1)  # [T, ple_dim]
++        if self.is_nvfp4:
++            from hibana.kernels.ple_nvfp4 import dequant_ple_nvfp4
++            emb = dequant_ple_nvfp4(rows, self.scale)  # [T, ple_dim] bf16
++        else:
++            emb = (rows.view(torch.float8_e4m3fn).to(torch.bfloat16) * self.scale).to(torch.bfloat16).reshape(t, -1)  # [T, ple_dim]
+         key = self.key_proj(emb)  # [T, hc*H]
+         value = self.value_proj(emb)  # [T, H]
+         key_n = grouped_gemma_rms(key, self.norm_key, self.eps, self.hidden).unflatten(-1, (self.hc, self.hidden))
+diff --git a/hibana/model/flashnext/vision.py b/hibana/model/flashnext/vision.py
+index fa2c9cb..38b8dc2 100644
+--- a/hibana/model/flashnext/vision.py
++++ b/hibana/model/flashnext/vision.py
+@@ -40,8 +40,25 @@ class QwenVision:
+         config.pop('deepstack_visual_indexes',None)
+         with torch.device('meta'):
+             self.tower=Qwen3_5VisionModel(Qwen3_5VisionConfig(**config))
+-        state={name:weights.get('model.visual.'+name).to(self.device) for name in self.tower.state_dict()}
+-        self.tower.load_state_dict(state,assign=True)
++        # Auto-detect quantized vision projections (MXFP8 attn + W4A16_NVFP4 MLP/merger in FP4-Local).
++        quant_modules = {}
++        for mod_name, mod in list(self.tower.named_modules()):
++            if not isinstance(mod, torch.nn.Linear):
++                continue
++            pfx = 'model.visual.' + mod_name
++            if (pfx + '.weight_scale') in weights:
++                wt = weights.get(pfx + '.weight')
++                if wt.dtype in (torch.float8_e4m3fn, torch.uint8):
++                    quant_modules[mod_name] = (pfx, wt)
++        state = {}
++        for name in self.tower.state_dict():
++            mod_name = name.rsplit('.', 1)[0] if '.' in name else ''
++            if mod_name in quant_modules:
++                continue
++            state[name] = weights.get('model.visual.' + name).to(self.device)
++        self.tower.load_state_dict(state, strict=not quant_modules, assign=True)
++        if quant_modules:
++            self._install_quant_linears(weights, quant_modules)
+         r=self.tower.rotary_pos_emb
+         r.inv_freq=1.0/(r.theta ** (torch.arange(0,r.dim,2,dtype=torch.float32,device=self.device)/r.dim))
+         self.tower.eval()
+@@ -49,9 +66,49 @@ class QwenVision:
+                    size={'shortest_edge':MIN_PIXELS,'longest_edge':self.max_pixels},
+                    image_mean=[0.5]*3,image_std=[0.5]*3)
+ 
++    def _install_quant_linears(self, weights, quant_modules):
++        from hibana.weights.modelopt import swizzle_block_scales, unpack_fp4
++
++        class _VisionMxfp8Linear(torch.nn.Module):
++            def __init__(self, w, sc_swiz, bias):
++                super().__init__()
++                self.register_buffer('weight', w)
++                self.register_buffer('weight_scale_swiz', sc_swiz)
++                self.bias = torch.nn.Parameter(bias, requires_grad=False) if bias is not None else None
++
++            def forward(self, x):
++                from hibana.kernels.mxfp8_gemv_cuda import mxfp8_linear
++                y = mxfp8_linear(x, self.weight, self.weight_scale_swiz, 0)
++                return y + self.bias if self.bias is not None else y
++
++        class _VisionNvfp4Linear(torch.nn.Module):
++            def __init__(self, w, sc, sc2, bias):
++                super().__init__()
++                self.register_buffer('weight', w)
++                self.register_buffer('weight_scale', sc)
++                self.register_buffer('weight_scale_2', sc2)
++                self.bias = torch.nn.Parameter(bias, requires_grad=False) if bias is not None else None
++
++            def forward(self, x):
++                w_bf16 = (unpack_fp4(self.weight, self.weight_scale) * self.weight_scale_2).to(x.dtype)
++                return torch.nn.functional.linear(x, w_bf16, self.bias)
++
++        for mod_name, (pfx, wt_cpu) in quant_modules.items():
++            bias = weights.get(pfx + '.bias').to(self.device) if (pfx + '.bias') in weights else None
++            sc = weights.get(pfx + '.weight_scale').to(self.device)
++            if wt_cpu.dtype == torch.float8_e4m3fn:
++                new_mod = _VisionMxfp8Linear(wt_cpu.to(self.device).contiguous(), swizzle_block_scales(sc).contiguous(), bias)
++            else:
++                sc2 = weights.get(pfx + '.weight_scale_2').float().reshape(()).to(self.device)
++                new_mod = _VisionNvfp4Linear(wt_cpu.to(self.device).contiguous(), sc.contiguous(), sc2, bias)
++            parent_name, _, child_name = mod_name.rpartition('.')
++            parent = self.tower.get_submodule(parent_name) if parent_name else self.tower
++            setattr(parent, child_name, new_mod)
++
+     @property
+     def bytes(self):
+-        return sum(p.numel()*p.element_size() for p in self.tower.parameters())
++        return (sum(p.numel()*p.element_size() for p in self.tower.parameters())
++                + sum(b.numel()*b.element_size() for b in self.tower.buffers()))
+ 
+     def grid(self,width,height):
+         h,w=smart_resize(height,width,factor=PATCH*MERGE,min_pixels=MIN_PIXELS,max_pixels=self.max_pixels)
+diff --git a/hibana/weights/fast_io.py b/hibana/weights/fast_io.py
+new file mode 100644
+index 0000000..071966c
+--- /dev/null
++++ b/hibana/weights/fast_io.py
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Parallel multi-threaded direct pread() safetensors reader for fast cold weight loading on GB10."""
++
++from __future__ import annotations
++
++import ctypes
++import json
++import os
++import struct
++from concurrent.futures import ThreadPoolExecutor
++
++import torch
++
++_LIBC = None
++try:
++    _libc = ctypes.CDLL("libc.so.6", use_errno=True)
++    _libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
++    _libc.pread.restype = ctypes.c_ssize_t
++    _LIBC = _libc
++except OSError:
++    _LIBC = None
++
++_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
++    "BOOL": torch.bool,
++    "U8": torch.uint8,
++    "I8": torch.int8,
++    "U16": torch.uint16,
++    "I16": torch.int16,
++    "U32": torch.uint32,
++    "I32": torch.int32,
++    "U64": torch.uint64,
++    "I64": torch.int64,
++    "F16": torch.float16,
++    "BF16": torch.bfloat16,
++    "F32": torch.float32,
++    "F64": torch.float64,
++    "F8_E4M3": torch.float8_e4m3fn,
++    "F8_E5M2": torch.float8_e5m2,
++}
++
++
++class FastSafetensorsReader:
++    """Caches shard FDs + parsed safetensors headers across all layers for GIL-free parallel pread()."""
++
++    def __init__(self, w, workers: int | None = None):
++        self.snap = w.snap
++        self.weight_map = w._map
++        self.workers = workers or min(16, max(4, (os.cpu_count() or 8)))
++        self._fds: dict[str, int] = {}
++        self._meta: dict[str, tuple[int, dict]] = {}
++        self._pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=self.workers)
++
++        for sh in sorted(set(self.weight_map.values())):
++            fd = os.open(str(self.snap / sh), os.O_RDONLY)
++            self._fds[sh] = fd
++            hlen = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
++            hdr = json.loads(os.pread(fd, hlen, 8))
++            self._meta[sh] = (8 + hlen, hdr)
++
++    def meta(self, name: str) -> tuple[int, int, int, list[int], str]:
++        sh = self.weight_map[name]
++        base, hdr = self._meta[sh]
++        info = hdr[name]
++        s0, s1 = info["data_offsets"]
++        return self._fds[sh], base + s0, s1 - s0, info["shape"], info["dtype"]
++
++    @staticmethod
++    def pread_into(fd: int, dst_ptr: int, nbytes: int, offset: int) -> None:
++        if nbytes == 0:
++            return
++        if _LIBC is not None:
++            done = 0
++            while done < nbytes:
++                r = _LIBC.pread(fd, dst_ptr + done, nbytes - done, offset + done)
++                if r <= 0:
++                    err = ctypes.get_errno()
++                    raise OSError(err, f"pread failed (fd={fd}, offset={offset + done}, rem={nbytes - done})")
++                done += r
++        else:
++            buf = os.pread(fd, nbytes, offset)
++            if len(buf) != nbytes:
++                raise OSError(f"short pread: got {len(buf)} of {nbytes}")
++            ctypes.memmove(dst_ptr, buf, nbytes)
++
++    def read_tensor(self, name: str) -> torch.Tensor:
++        """Read any tensor directly into a fresh contiguous CPU torch.Tensor via GIL-free pread()."""
++        fd, off, nb, shape, dt_str = self.meta(name)
++        dt = _SAFETENSORS_DTYPES[dt_str]
++        out = torch.empty(shape, dtype=dt)
++        if nb:
++            self.pread_into(fd, out.data_ptr(), nb, off)
++        return out
++
++    def read_tensor_into(self, name: str, dst_ptr: int, expected_bytes: int | None = None) -> int:
++        fd, off, nb, _, _ = self.meta(name)
++        if expected_bytes is not None and nb != expected_bytes:
++            raise ValueError(f"{name}: expected {expected_bytes} bytes, got {nb}")
++        self.pread_into(fd, dst_ptr, nb, off)
++        return nb
++
++    def read_bytes(self, name: str) -> bytes:
++        fd, off, nb, _, _ = self.meta(name)
++        return os.pread(fd, nb, off) if nb else b""
++
++    def read_scalar_f32(self, name: str) -> float:
++        fd, off, nb, _, dt = self.meta(name)
++        buf = os.pread(fd, nb, off)
++        if dt == "F32":
++            return struct.unpack("<f", buf)[0]
++        if dt == "BF16":
++            u16 = struct.unpack("<H", buf)[0]
++            return struct.unpack("<f", struct.pack("<I", u16 << 16))[0]
++        if dt == "F16":
++            return float(torch.frombuffer(bytearray(buf), dtype=torch.float16).item())
++        raise ValueError(f"{name}: unsupported scalar dtype {dt!r}")
++
++    def map_chunks(self, fn, total: int) -> None:
++        if self._pool is None or self.workers <= 1 or total <= 1:
++            fn(range(total))
++            return
++        step = (total + self.workers - 1) // self.workers
++        chunks = [range(i, min(total, i + step)) for i in range(0, total, step)]
++        list(self._pool.map(fn, chunks))
++
++    def close(self, drop_page_cache: bool = True) -> None:
++        if self._pool is not None:
++            self._pool.shutdown(wait=True)
++            self._pool = None
++        for fd in self._fds.values():
++            if drop_page_cache and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
++                try:
++                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
++                except OSError:
++                    pass
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++        self._fds.clear()
++        self._meta.clear()
++
++
++def get_fast_reader(w) -> FastSafetensorsReader:
++    reader = getattr(w, "_fast_io", None)
++    if reader is None:
++        reader = FastSafetensorsReader(w)
++        w._fast_io = reader
++    return reader
+diff --git a/hibana/weights/safetensors.py b/hibana/weights/safetensors.py
+index ac7caaf..65f69ce 100644
+--- a/hibana/weights/safetensors.py
++++ b/hibana/weights/safetensors.py
+@@ -25,6 +25,9 @@ class SnapshotWeights:
+         return name in self._map
+ 
+     def get(self, name: str) -> torch.Tensor:
++        fast = getattr(self, "_fast_io", None)
++        if fast is not None:
++            return fast.read_tensor(name)
+         shard = self._map[name]
+         handle = self._handles.get(shard)
+         if handle is None:
+@@ -40,22 +43,35 @@ class SnapshotWeights:
+         """The files holding `names`, in first-use order."""
+         return [self.snap / shard for shard in dict.fromkeys(self._map[name] for name in names)]
+ 
++    _WHOLE_MAX_BYTES = 2 << 30
++
+     def ahead(self, names) -> None:
+         """Start reading the files holding `names` whole (`files.ahead`), for a later `get_whole`."""
+         for path in self.shards(names):
+-            files.ahead(path)
++            if path.stat().st_size <= self._WHOLE_MAX_BYTES:
++                files.ahead(path)
+ 
+     def get_whole(self, names, device) -> dict[str, torch.Tensor]:
+         """`names` as views of one device copy of each file holding them, read whole (`weights/files.py`): for files
+         that hold little else, such as one layer's routed experts. The files' other tensors are copied too."""
+         out = {}
+         for path in self.shards(names):
+-            data = files.take(path)
+-            entries = files.layout(data)
+-            raw = files.as_tensor(data).to(device)
+-            del data
+-            out.update({name: files.tensor(raw, entries[name]) for name in names if self.snap / self._map[name] == path})
++            shard_names = [name for name in names if self.snap / self._map[name] == path]
++            if path.stat().st_size > self._WHOLE_MAX_BYTES:
++                for name in shard_names:
++                    out[name] = self.get(name).to(device)
++            else:
++                data = files.take(path)
++                entries = files.layout(data)
++                raw = files.as_tensor(data).to(device)
++                del data
++                out.update({name: files.tensor(raw, entries[name]) for name in shard_names})
+         return out
+ 
+-    def close(self) -> None:
++    def close(self, keep_fast: bool = False) -> None:
+         self._handles.clear()
++        if not keep_fast:
++            fast = getattr(self, "_fast_io", None)
++            if fast is not None:
++                fast.close(drop_page_cache=True)
++                self._fast_io = None
