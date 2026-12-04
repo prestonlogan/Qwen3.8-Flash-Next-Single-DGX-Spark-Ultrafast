@@ -2,26 +2,12 @@
 
 These commands reserve `/tmp/spark-gpu.lock`, start their own server on loopback and stop it after the run.
 Run on a reserved Spark with the gateway and other GPU workloads paused, a populated model cache, and a free
-port. Each runner stops when system `MemAvailable` falls below 12 GiB and saves the lowest observed value.
+port. Each runner stops after two consecutive `MemAvailable` checks below 12 GiB and records the low watermark.
 Results directories must be fresh. Stopped containers, build images and logs remain available for inspection.
 
-The combined runner builds the v1.5 decisions image and uses it for both MoE settings. From the recipe root on the Spark:
-
-```sh
-tools/v15_spark_run.sh --out ./results/v15-decisions
-```
-
-Add `--dry-run` to print the plan. The combined run takes an estimated 4–10 hours with cached images and weights.
-It records the running `hibana-flashnext` image ID, Compose stack and llama-swap state, pauses serving and builds
-once using Docker's existing cache. It runs #40 twice, at 1024 and then 256, followed by #24 and #33. Each #40 arm
-confirms the effective cutoff and measures engine TTFT for the same uncached 561-token prompt. On completion or
-benchmark failure the runner stops its test containers, restores the original service and verifies a chat response
-from the recorded image. It writes `summary.md` and JSON receipts, including partial results on abort.
-
-Use `--serving-container` and `--restore-model` if the serving names differ. The default llama-swap check uses
-`qwen3.8-flash-next-hibana-fast` on loopback port 30002. For a standalone container, set `--gateway-unit ''`
-and supply `--restore-url` if it serves on a port other than 8888. Start with the service running so the
-runner can record and verify what it restores.
+The combined runner includes the final build, quality and speed suites, the issue retests, and four
+LiveCodeBench configurations. The [Spark run instructions](../../tools/README.md) list the inputs,
+per-step time estimates, and resume command.
 
 When running #24, #33 or #40 individually, build the candidate image beforehand. The scripts default to
 `hibana-flashnext-vision:v15-guard-followups-v3`.

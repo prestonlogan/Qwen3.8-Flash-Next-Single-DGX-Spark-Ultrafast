@@ -31,6 +31,8 @@ class Kit:
         self.transcript = self.out / "commands.log"
         self.started = time.monotonic()
         self.low_kib = None
+        self.low_checks = 0
+        self.memory_checked_at = float("-inf")
 
     def note(self, text):
         print(text, flush=True)
@@ -38,14 +40,18 @@ class Kit:
             print(text, file=log)
 
     def check_memory(self):
-        if self.dry:
+        now = time.monotonic()
+        if self.dry or now - self.memory_checked_at < 0.25:
             return
+        self.memory_checked_at = now
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 available = int(line.split()[1])
                 self.low_kib = available if self.low_kib is None else min(self.low_kib, available)
-                if self.low_kib < FLOOR_KIB:
-                    raise MemoryFloor(f"Spark MemAvailable crossed 12 GiB ({self.low_kib / 1024**2:.2f} GiB)")
+                self.low_checks = self.low_checks + 1 if available < FLOOR_KIB else 0
+                if self.low_checks >= 2:
+                    raise MemoryFloor(f"Spark MemAvailable below 12 GiB on two consecutive checks "
+                                      f"({available / 1024**2:.2f} GiB)")
                 return
         raise RuntimeError("MemAvailable is missing from /proc/meminfo")
 
