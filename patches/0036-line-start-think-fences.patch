@@ -1,0 +1,121 @@
+diff --git a/hibana/engine/think_close.py b/hibana/engine/think_close.py
+index 755770b..0f2a4cf 100644
+--- a/hibana/engine/think_close.py
++++ b/hibana/engine/think_close.py
+@@ -21,8 +21,23 @@ from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID
+ EOS_IDS = (248046, 248044)
+
+
++# Token transitions for fence parity and the (possibly indented) start of a line.
++_FENCE_AT_START, _FENCE_AFTER_NEWLINE, _KEEP_START, _SET_START = 1, 2, 4, 8
++
++
++def _fence_transition(surface: str) -> int:
++    lines = surface.replace("Ġ", " ").replace("ĉ", "\t").replace("Ċ", "\n").split("\n")
++    lines = [line.lstrip(" \t") for line in lines]
++    flags = _FENCE_AT_START if lines[0].startswith("```") else 0
++    if sum(line.startswith("```") for line in lines[1:]) % 2:
++        flags |= _FENCE_AFTER_NEWLINE
++    if not lines[-1]:
++        flags |= _SET_START if len(lines) > 1 else _KEEP_START
++    return flags
++
++
+ def install(ex, tok) -> None:
+-    """Attach the ends-in-newline and fence-count tables plus a decode fn to the
++    """Attach the ends-in-newline and fence-transition tables plus a decode fn to the
+     executor (`ex`). `tok` is the api SnapshotTokenizer."""
+     vocab = tok._tok.get_vocab(with_added_tokens=True)
+     install_newline_ids(vocab)
+@@ -40,10 +55,9 @@ def install(ex, tok) -> None:
+     for surface, i in vocab.items():
+         if surface.endswith("Ċ") or surface.endswith("\n"):
+             table[i] = True
+-        n = surface.count("```")
+-        if n:
+-            _FENCE_HOST[i] = n
+-            fence[i] = n
++        transition = _fence_transition(surface)
++        _FENCE_HOST[i] = transition
++        fence[i] = transition
+         nl_at = max(surface.rfind("Ċ"), surface.rfind("\n"))
+         tail = surface[nl_at + 1:] if nl_at >= 0 else surface
+         # Every token with a newline starts a new line, whether or not it also holds a quote. Before, only a token
+@@ -62,7 +76,7 @@ def install(ex, tok) -> None:
+     ex._think_decode = lambda ids: tok.decode(ids, skip_special_tokens=True)
+
+
+-_FENCE_HOST: list[int] = []  # "```" count per token id, set by install
++_FENCE_HOST: list[int] = []  # fence transition flags per token id, set by install
+ _BT_HOST: list[tuple[int, int, int]] = []  # (has newline, ` count, ` count after last newline) per token
+ _DQ_HOST: list[tuple[int, int, int]] = []  # same for double quotes
+
+@@ -101,8 +115,12 @@ def note(r, token: int) -> None:
+         r._think_open = False
+     elif token == OPEN_ID and len(getattr(r, "output_ids", ())) <= 1:
+         r._think_open = True
+-    if _FENCE_HOST and token < len(_FENCE_HOST) and _FENCE_HOST[token]:
+-        r._fence_par = (getattr(r, "_fence_par", 0) + _FENCE_HOST[token]) & 1
++    if _FENCE_HOST:
++        flags = _FENCE_HOST[token] if token < len(_FENCE_HOST) else 0
++        at_start = getattr(r, "_at_sol", True)
++        toggle = bool(flags & _FENCE_AFTER_NEWLINE) ^ (at_start and bool(flags & _FENCE_AT_START))
++        r._fence_par = fence_par(r) ^ toggle
++        r._at_sol = bool(flags & _SET_START) or (at_start and bool(flags & _KEEP_START))
+     # Inline code span and quote parity on the current line: a token with a
+     # newline starts a new line at its tail, else counts accumulate.
+     if _BT_HOST and token < len(_BT_HOST):
+@@ -145,6 +163,25 @@ def _force_budget_close(logits, requests, flags, open_rows, close_id: int, width
+         logits[:, close_id].masked_fill_(forced, 0.0)
+
+
++def _prefix_states(keep, value, initial):
++    """State before each draft and after the last draft, using the last update per row."""
++    columns = torch.arange(1, keep.shape[1] + 1, device=keep.device)
++    last = torch.where(keep, 0, columns).cummax(1).values
++    return torch.cat((initial.unsqueeze(1), value), dim=1).gather(1, torch.nn.functional.pad(last, (1, 0)))
++
++
++def _fence_rows(requests, transitions):
++    device = transitions.device
++    at_start, parity = torch.tensor(
++        [(getattr(r, "_at_sol", True), fence_par(r)) for r in requests],
++        dtype=torch.bool, pin_memory=device.type == "cuda",
++    ).to(device, non_blocking=True).unbind(1)
++    start = _prefix_states((transitions & _KEEP_START).bool(), (transitions & _SET_START).bool(), at_start)
++    toggle = (transitions & _FENCE_AFTER_NEWLINE).bool() ^ (start[:, :-1] & (transitions & _FENCE_AT_START).bool())
++    count = torch.nn.functional.pad(toggle.cumsum(1, dtype=torch.int32), (1, 0))
++    return ((count + parity.unsqueeze(1)) & 1).bool()
++
++
+ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None, dq=None) -> bool:
+     """Mask CLOSE_ID in verify logits [b * s, V] where a real close cannot
+     happen. `drafts` [b, k] are the round's proposals (s = k + 1); `prev` [b * s]
+@@ -164,12 +201,7 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
+     prev_t = prev.to(device, non_blocking=True) if prev.device != device else prev
+     legal = nl[prev_t]  # [b * s]: newline-ending previous token
+     if fence is not None:
+-        parity = torch.tensor([fence_par(r) for r in requests], dtype=torch.int32,
+-                              pin_memory=device.type == "cuda").to(device, non_blocking=True)
+-        fc = fence[drafts].to(torch.int32).cumsum(1)  # [b, k] fence count through each draft
+-        fc = torch.nn.functional.pad(fc, (1, 0))  # [b, k + 1]: count in drafts[:, :j]
+-        inside = ((parity.unsqueeze(1) + fc) % 2).reshape(-1).bool()  # [b * s]
+-        legal = legal & ~inside
++        legal = legal & ~_fence_rows(requests, fence[drafts]).reshape(-1)
+     # Backtick and double-quote parity on the current line needs no work here. A close is legal only on a row whose
+     # previous token ENDS in a newline, and a line that has just begun holds no quote, so that parity is always even
+     # where `legal` is still set. (This block used to sum the counts over the drafts with no reset at a newline, which
+@@ -198,9 +230,10 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
+     committed = torch.tensor(flags, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+     prev_t = torch.tensor(list(prev_ids), dtype=torch.int64, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+     legal = nl[prev_t]
+-    if fence_par_flags is not None:
+-        inside = torch.tensor(fence_par_flags, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+-        legal = legal & ~inside
++    if fence_par_flags is None:
++        fence_par_flags = [fence_par(r) for r in requests]
++    inside = torch.tensor(fence_par_flags, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)
++    legal = legal & ~inside
+     line_host = [[*line_state(r)] for r in requests]
+     if any(any(row) for row in line_host):
+         lp = torch.tensor(line_host, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)

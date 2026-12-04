@@ -173,6 +173,10 @@ RUN git apply /opt/patches/0034-clamp-reasoning-budget.patch \
 RUN git apply /opt/patches/0035-omit-structured-reasoning.patch \
     && .venv/bin/python -m compileall -q hibana/api/server.py
 
+# 0036: only line-start Markdown fences affect thinking-close parity.
+RUN git apply /opt/patches/0036-line-start-think-fences.patch \
+    && .venv/bin/python /opt/patches/test_0036_line_start_think_fences.py
+
 ARG V15_FORCED_TOOL_BUDGET_VARIANT=0
 RUN if [ "$V15_FORCED_TOOL_BUDGET_VARIANT" = 1 ]; then \
         git apply /opt/patches/variants/forced-tool-thinking-budget.patch && \
