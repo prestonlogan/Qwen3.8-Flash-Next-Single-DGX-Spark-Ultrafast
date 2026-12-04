@@ -1,0 +1,250 @@
+diff --git a/hibana/engine/config.py b/hibana/engine/config.py
+index 0a76dca..8a9b1f3 100644
+--- a/hibana/engine/config.py
++++ b/hibana/engine/config.py
+@@ -88,6 +88,7 @@ class EngineConfig:
+     hf_cache: str | None = None               # HIBANA_HF_CACHE, else HF_HOME: the 27B's model cache
+     flashnext_cache: str | None = None        # HIBANA_FLASHNEXT_CACHE: Flash-Next's model cache
+     max_context: int | None = None            # HIBANA_MAX_CONTEXT (0/unset: the target's)
++    visible_eos_guard: bool = False           # HIBANA_VISIBLE_EOS_GUARD: keep open visible markup from ending on EOS
+     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
+     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
+     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot for decode-sized all-reduces between two ranks) or nccl (every one on NCCL, as vLLM)
+@@ -188,6 +189,7 @@ class EngineConfig:
+             hf_cache=_str(e, "HIBANA_HF_CACHE") or _str(e, "HF_HOME"),
+             flashnext_cache=_str(e, "HIBANA_FLASHNEXT_CACHE"),
+             max_context=_int(e, "HIBANA_MAX_CONTEXT", 0) or None,
++            visible_eos_guard=_flag(e, "HIBANA_VISIBLE_EOS_GUARD"),
+             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
+             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
+             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
+diff --git a/hibana/engine/spec.py b/hibana/engine/spec.py
+index 9814db5..2798988 100644
+--- a/hibana/engine/spec.py
++++ b/hibana/engine/spec.py
+@@ -466,7 +466,8 @@ class SpecDecoder:
+         y = batch.proposal.tokens
+         logits, z_flat = st["logits"], st["argmax"][:n]  # logits packed: [rows, V]
+         nl, decode = getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None)
+-        think_active = nl is not None and any(think_close.think_open(r, decode) for r in reqs)
++        think_active = nl is not None and (think_close.visible_eos_enabled()
++                                           or any(think_close.think_open(r, decode) for r in reqs))
+         if batch.sampled or any(r.grammar is not None for r in reqs) or think_active:
+             logits = logits.index_select(0, st["unpack"][:n])  # the rows they read, unpacked: [b * width, V]
+             constrained = self._constrain(batch, logits)
+diff --git a/hibana/engine/think_close.py b/hibana/engine/think_close.py
+index 96ac56f..f24377a 100644
+--- a/hibana/engine/think_close.py
++++ b/hibana/engine/think_close.py
+@@ -13,8 +13,10 @@ from __future__ import annotations
+
+ import torch
+
++from hibana.engine.config import current
++
+ from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID
+-from hibana.engine.think_guard import install_newline_ids, install_whitespace_ids
++from hibana.engine.think_guard import _TOOL_OPEN_ID, _TOOL_CLOSE_ID, install_newline_ids, install_whitespace_ids
+
+ # The turn-ending stop tokens (im_end, endoftext): never legal inside thinking.
+ # Masking only the close id routes quote-intent into EOS, which the think
+@@ -54,12 +56,14 @@ def install(ex, tok) -> None:
+     fence = torch.zeros(size, dtype=torch.int32)
+     bt = torch.zeros(size, dtype=torch.int32)
+     dq = torch.zeros(size, dtype=torch.int32)
++    visible_guard = visible_eos_enabled()
+     for surface, i in vocab.items():
+         if surface.endswith("Ċ") or surface.endswith("\n"):
+             table[i] = True
+         transition = _fence_transition(surface)
+-        _FENCE_HOST[i] = transition
+-        fence[i] = transition
++        if transition:
++            _FENCE_HOST[i] = transition
++            fence[i] = transition
+         nl_at = max(surface.rfind("Ċ"), surface.rfind("\n"))
+         tail = surface[nl_at + 1:] if nl_at >= 0 else surface
+         # Every token with a newline starts a new line, whether or not it also holds a quote. Before, only a token
+@@ -68,9 +72,16 @@ def install(ex, tok) -> None:
+         has_nl = 1 if nl_at >= 0 else 0
+         for host, dev, mark in ((_BT_HOST, bt, "`"), (_DQ_HOST, dq, '"')):
+             full, after = min(surface.count(mark), 255), min(tail.count(mark), 255)
+-            if has_nl or full:
++            if visible_guard and mark == "`":
++                full = surface.replace("```", "").count(mark) & 1
++                after = tail.replace("```", "").count(mark) & 1
++                encoded = (has_nl << 2) | (after << 1) | full
++            else:
++                encoded = full
++            if encoded:
++                dev[i] = encoded
++            if has_nl or full or after:
+                 host[i] = (has_nl, full, after)
+-                dev[i] = full
+     ex._think_nl = table.to(ex.device)
+     ex._think_fence = fence.to(ex.device)
+     ex._think_bt = bt.to(ex.device)
+@@ -111,12 +122,24 @@ def _detect(r, decode) -> bool:
+     return out[0] == OPEN_ID
+
+
++def visible_eos_enabled() -> bool:
++    return current().visible_eos_guard
++
++
+ def note(r, token: int) -> None:
+     """Track thinking state from each emitted token (Request.push)."""
++    visible_guard = visible_eos_enabled()
+     if token == CLOSE_ID:
+         r._think_open = False
++        if visible_guard:
++            r._fence_par = r._line_bt = r._line_dq = 0
++            r._at_sol = True
++            r._in_tool_call = False
++            return
+     elif token == OPEN_ID and len(getattr(r, "output_ids", ())) <= 1:
+         r._think_open = True
++    if visible_guard and token in (_TOOL_OPEN_ID, _TOOL_CLOSE_ID):
++        r._in_tool_call = token == _TOOL_OPEN_ID
+     if _FENCE_HOST:
+         flags = _FENCE_HOST[token] if token < len(_FENCE_HOST) else 0
+         at_start = getattr(r, "_at_sol", True)
+@@ -172,16 +195,41 @@ def _prefix_states(keep, value, initial):
+     return torch.cat((initial.unsqueeze(1), value), dim=1).gather(1, torch.nn.functional.pad(last, (1, 0)))
+
+
+-def _fence_rows(requests, transitions):
++def _parity_rows(toggle, initial, reset=None):
++    counts = torch.nn.functional.pad(toggle.cumsum(1, dtype=torch.int32), (1, 0)) + initial.unsqueeze(1)
++    if reset is not None:
++        offsets = _prefix_states(~reset, counts[:, :-1], torch.zeros_like(counts[:, 0]))
++        counts = counts - offsets
++    return (counts & 1).bool()
++
++
++def _fence_rows(requests, transitions, reset=None):
+     device = transitions.device
+     at_start, parity = torch.tensor(
+         [(getattr(r, "_at_sol", True), fence_par(r)) for r in requests],
+         dtype=torch.bool, pin_memory=device.type == "cuda",
+     ).to(device, non_blocking=True).unbind(1)
++    if reset is not None:
++        transitions = torch.where(reset, _SET_START, transitions)
+     start = _prefix_states((transitions & _KEEP_START).bool(), (transitions & _SET_START).bool(), at_start)
+     toggle = (transitions & _FENCE_AFTER_NEWLINE).bool() ^ (start[:, :-1] & (transitions & _FENCE_AT_START).bool())
+-    count = torch.nn.functional.pad(toggle.cumsum(1, dtype=torch.int32), (1, 0))
+-    return ((count + parity.unsqueeze(1)) & 1).bool()
++    return _parity_rows(toggle, parity, reset)
++
++
++def _visible_rows(requests, drafts, bt, closes, inside_fence):
++    device = drafts.device
++    in_tool, in_ticks = torch.tensor(
++        [(getattr(r, "_in_tool_call", False), line_state(r)[0]) for r in requests],
++        dtype=torch.bool, pin_memory=device.type == "cuda",
++    ).to(device, non_blocking=True).unbind(1)
++    opens = drafts == _TOOL_OPEN_ID
++    tool_rows = _prefix_states(~(opens | (drafts == _TOOL_CLOSE_ID) | closes), opens, in_tool)
++    if bt is None:
++        return inside_fence | tool_rows
++    transitions = bt[drafts]
++    nl = (transitions & 4).bool()
++    toggle = torch.where(nl, (transitions & 2).bool(), (transitions & 1).bool()) & ~closes
++    return inside_fence | tool_rows | _parity_rows(toggle, in_ticks, nl | closes)
+
+
+ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None, dq=None) -> bool:
+@@ -192,18 +240,25 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
+     newline-ending token outside an open code fence. Returns True when applied."""
+     if nl is None or CLOSE_ID >= logits.shape[-1]:
+         return False
++    visible_guard = visible_eos_enabled()
+     flags = _flags(requests, decode)
+     if flags is None:
+-        return False
++        if not visible_guard:
++            return False
++        flags = [False] * len(requests)
+     device = logits.device
+     committed = torch.tensor(flags, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+-    saw = (drafts == CLOSE_ID).to(torch.int64).cumsum(1)  # [b, k] closes through each draft
++    closes = drafts == CLOSE_ID
++    saw = closes.to(torch.int64).cumsum(1)  # [b, k] closes through each draft
+     before = torch.nn.functional.pad(saw, (1, 0))  # [b, k + 1]: closes in drafts[:, :j]
+     open_rows = committed.unsqueeze(1) & (before == 0)  # [b, s]
+     prev_t = prev.to(device, non_blocking=True) if prev.device != device else prev
+     legal = nl[prev_t]  # [b * s]: newline-ending previous token
+     if fence is not None:
+-        legal = legal & ~_fence_rows(requests, fence[drafts]).reshape(-1)
++        inside_fence = _fence_rows(requests, fence[drafts], closes if visible_guard else None)
++        legal = legal & ~inside_fence.reshape(-1)
++    elif visible_guard:
++        inside_fence = torch.zeros_like(open_rows)
+     # Backtick and double-quote parity on the current line needs no work here. A close is legal only on a row whose
+     # previous token ENDS in a newline, and a line that has just begun holds no quote, so that parity is always even
+     # where `legal` is still set. (This block used to sum the counts over the drafts with no reset at a newline, which
+@@ -212,9 +267,10 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
+     cond = open_rows.reshape(-1) & ~legal
+     logits[:, CLOSE_ID].masked_fill_(cond, float("-inf"))
+     open_flat = open_rows.reshape(-1)
+-    for eos in EOS_IDS:
+-        if eos < logits.shape[-1]:
+-            logits[:, eos].masked_fill_(open_flat, float("-inf"))
++    eos_mask = open_flat
++    if visible_guard:
++        eos_mask = eos_mask | _visible_rows(requests, drafts, bt, closes, inside_fence).reshape(-1)
++    _mask_eos(logits, eos_mask)
+     _force_budget_close(logits, requests, flags, open_flat, CLOSE_ID, drafts.shape[1] + 1)
+     return True
+
+@@ -225,9 +281,12 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
+     `fence_par_flags` are the requests' fence parities (1: inside an open fence)."""
+     if nl is None or CLOSE_ID >= logits.shape[-1]:
+         return False
++    visible_guard = visible_eos_enabled()
+     flags = _flags(requests, decode)
+     if flags is None:
+-        return False
++        if not visible_guard:
++            return False
++        flags = [False] * len(requests)
+     device = logits.device
+     committed = torch.tensor(flags, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+     prev_t = torch.tensor(list(prev_ids), dtype=torch.int64, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+@@ -242,8 +301,19 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
+         legal = legal & ~lp.any(1)
+     cond = committed & ~legal
+     logits[:, CLOSE_ID].masked_fill_(cond, float("-inf"))
+-    for eos in EOS_IDS:
+-        if eos < logits.shape[-1]:
+-            logits[:, eos].masked_fill_(committed, float("-inf"))
++    eos_mask = committed
++    if visible_guard:
++        markup = torch.tensor(
++            [getattr(r, "_in_tool_call", False) or line_state(r)[0] for r in requests],
++            dtype=torch.bool, pin_memory=device.type == "cuda",
++        ).to(device, non_blocking=True)
++        eos_mask = eos_mask | inside | markup
++    _mask_eos(logits, eos_mask)
+     _force_budget_close(logits, requests, flags, committed, CLOSE_ID, 1)
+     return True
++
++
++def _mask_eos(logits, mask):
++    for eos in EOS_IDS:
++        if eos < logits.shape[-1]:
++            logits[:, eos].masked_fill_(mask, float("-inf"))
+diff --git a/tests/unit/test_engine_config.py b/tests/unit/test_engine_config.py
+index debabff..4983845 100644
+--- a/tests/unit/test_engine_config.py
++++ b/tests/unit/test_engine_config.py
+@@ -22,6 +22,9 @@ def test_accept_soft_is_a_finite_number_at_least_zero():
+
+
+ def test_environment_names_are_unchanged():
++    assert not EngineConfig.from_env({}).visible_eos_guard
++    assert not EngineConfig.from_env({"HIBANA_VISIBLE_EOS_GUARD": "0"}).visible_eos_guard
++    assert EngineConfig.from_env({"HIBANA_VISIBLE_EOS_GUARD": "1"}).visible_eos_guard
+     c = EngineConfig.from_env({"HIBANA_W3_DECODE": "1", "HIBANA_DRAFT_HEAD": "w3", "HIBANA_SPEC": "4", "HIBANA_QSA_SPARSE_GRAPHS": "0",
+                                "HIBANA_SSD": "1", "HIBANA_MAX_CONTEXT": "0", "HIBANA_TRACES_MAX_MIB": "",
+                                "HIBANA_FLASHNEXT_CACHE": "/fn", "HF_HOME": "/hf"})

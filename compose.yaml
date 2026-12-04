@@ -4,7 +4,7 @@
 name: hibana-flashnext-vision
 
 x-image: &image
-  image: ${HIBANA_IMAGE:-hibana-flashnext-vision:v15-cloud-close-v4}
+  image: ${HIBANA_IMAGE:-hibana-flashnext-vision:v15-guard-followups-v4}
   build:
     context: .
     args:
@@ -83,6 +83,7 @@ services:
       # Empty leaves the profile and engine defaults in charge.
       HIBANA_MOE_PAIR_BF16_ROWS: ${HIBANA_MOE_PAIR_BF16_ROWS:-}
       HIBANA_FORCED_TOOL_THINKING_BUDGET: ${HIBANA_FORCED_TOOL_THINKING_BUDGET:-}
+      HIBANA_VISIBLE_EOS_GUARD: ${HIBANA_VISIBLE_EOS_GUARD:-0}
       HIBANA_OMIT_REASONING: ${HIBANA_OMIT_REASONING:-0}
       HIBANA_REPORT_REPETITION_STOP: ${HIBANA_REPORT_REPETITION_STOP:-0}
       HIBANA_THINK_GUARD: ${HIBANA_THINK_GUARD:-}

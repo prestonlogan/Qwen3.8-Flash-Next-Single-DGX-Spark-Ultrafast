@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The Python runner resumes from per-step receipts under the same lock.
 runner="$(dirname -- "$0")/../bench/v15-fix-retests/spark_run.py"
 for arg in "$@"; do
     case "$arg" in

@@ -1,0 +1,144 @@
+diff --git a/hibana/engine/think_close.py b/hibana/engine/think_close.py
+index 0f2a4cf..96ac56f 100644
+--- a/hibana/engine/think_close.py
++++ b/hibana/engine/think_close.py
+@@ -13,7 +13,8 @@ from __future__ import annotations
+
+ import torch
+
+-from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID, install_newline_ids
++from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID
++from hibana.engine.think_guard import install_newline_ids, install_whitespace_ids
+
+ # The turn-ending stop tokens (im_end, endoftext): never legal inside thinking.
+ # Masking only the close id routes quote-intent into EOS, which the think
+@@ -41,6 +42,7 @@ def install(ex, tok) -> None:
+     executor (`ex`). `tok` is the api SnapshotTokenizer."""
+     vocab = tok._tok.get_vocab(with_added_tokens=True)
+     install_newline_ids(vocab)
++    install_whitespace_ids(vocab)
+     # The model's vocabulary is wider than the tokenizer's (Flash-Next: 248,320 logits, 248,077 entries): an id in the
+     # gap is a legal prompt id and a possible sample, and it indexes these tables.
+     size = max(max(vocab.values()) + 1, int(getattr(getattr(ex, "target", None), "vocab_size", 0) or 0))
+diff --git a/hibana/engine/think_guard.py b/hibana/engine/think_guard.py
+index 5d2e971..3a6aee6 100644
+--- a/hibana/engine/think_guard.py
++++ b/hibana/engine/think_guard.py
+@@ -83,6 +83,16 @@ def install_newline_ids(vocab: dict[str, int]) -> None:
+     _NEWLINE_IDS = frozenset(token for text, token in vocab.items() if "Ċ" in text or "\n" in text)
+
+
++_WHITESPACE_IDS = frozenset((198, 271))
++
++
++def install_whitespace_ids(vocab: dict[str, int]) -> None:
++    """Record tokens whose whole surface is whitespace, including byte-level BPE markers."""
++    global _WHITESPACE_IDS
++    markers = str.maketrans("ĠĉĊċČč", " \t\n\v\f\r")
++    _WHITESPACE_IDS = frozenset(token for surface, token in vocab.items() if surface.translate(markers).isspace())
++
++
+ # Prose & thinking n-gram parameters
+ _LONG_N = int(os.environ.get("HIBANA_TG_LONG_N", "24"))
+ _LONG_WIN = int(os.environ.get("HIBANA_TG_LONG_WIN", "4096"))
+@@ -385,9 +395,8 @@ class _PhaseWindow:
+ class _GuardState:
+     __slots__ = (
+         "phase",
+-        "forced_close",
++        "forced_close_at",
+         "think_tokens",
+-        "vis_tokens",
+         "win",
+         "stopped",
+         "in_tool_call",
+@@ -397,9 +406,8 @@ class _GuardState:
+
+     def __init__(self, in_think: bool) -> None:
+         self.phase: str = "think" if in_think else "visible"
+-        self.forced_close: bool = False
++        self.forced_close_at: int = 0
+         self.think_tokens: int = 0
+-        self.vis_tokens: int = 0
+         self.win: _PhaseWindow = _PhaseWindow()
+         self.stopped: bool = False
+         self.in_tool_call: bool = False
+@@ -526,8 +534,12 @@ def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
+             st.think_tokens += 1
+             if tok == _CLOSE_ID and not st.in_tool_call:
+                 st.phase = "visible"
+-        else:
+-            st.vis_tokens += 1
++
++
++def _empty_visible_answer(r, close_at: int, before_eos: list[int]) -> bool:
++    # Use the committed output so tokens from the ordinary sampler are counted
++    # even when a request switches between normal and speculative steps.
++    return all(token in _WHITESPACE_IDS for token in (*r.output_ids[close_at:], *before_eos))
+
+
+ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
+@@ -566,7 +578,6 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+         st.win = _PhaseWindow()
+         tail_vis = emitted[idx + 1 :]
+         if tail_vis:
+-            st.vis_tokens += len(tail_vis)
+             _push_visible_tokens(st, tail_vis, r.prompt_ids)
+         return emitted
+
+@@ -576,7 +587,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+         if (
+             _PREMATURE_EOS_ENABLED
+             and not ignore_eos
+-            and not st.forced_close
++            and not st.forced_close_at
+             and emitted[-1] in stops
+             and st.think_tokens >= 64
+             and (max_tok == 0 or (max_tok - out_len) >= 64)
+@@ -584,7 +595,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+             out = list(emitted)
+             out[-1] = _CLOSE_ID
+             st.phase = "visible"
+-            st.forced_close = True
++            st.forced_close_at = out_len
+             st.in_tool_call = False
+             st.in_code_fence = False
+             st.win = _PhaseWindow()
+@@ -613,10 +624,10 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+
+         if budget_hit or rep_reason is not None:
+             out = list(emitted)
+-            if emitted[-1] not in stops or not st.forced_close:
++            if emitted[-1] not in stops or not st.forced_close_at:
+                 out[-1] = _CLOSE_ID
+                 st.phase = "visible"
+-                st.forced_close = True
++                st.forced_close_at = out_len
+                 st.in_tool_call = False
+                 st.in_code_fence = False
+                 st.win = _PhaseWindow()
+@@ -632,21 +643,20 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+     if not ignore_eos and emitted[-1] in stops:
+         if (
+             _POST_CLOSE_EOS_ENABLED
+-            and st.forced_close
++            and st.forced_close_at
+             and not st.rescued_post_close
+-            and st.vis_tokens + len(emitted) <= 8
++            and out_len - st.forced_close_at <= 8
++            and _empty_visible_answer(r, st.forced_close_at, emitted[:-1])
+             and (max_tok == 0 or (max_tok - out_len) >= 64)
+         ):
+             out = list(emitted)
+             out[-1] = _NL2_ID
+             st.rescued_post_close = True
+-            st.vis_tokens += len(emitted)
+             _log(r, f"type=post_close_eos rescued immediate empty EOS after forced </think> at out_len={out_len}")
+             return out
+         st.stopped = True
+         return emitted
+
+-    st.vis_tokens += len(emitted)
+     rep_reason, ctx = _push_visible_tokens(st, emitted, r.prompt_ids)
+     if rep_reason is not None:
+         if not ignore_eos:
